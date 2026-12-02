@@ -7,6 +7,7 @@ import { EscPosBuilder, addLogoToBuilder, buildTicketEscPos, openCashDrawer } fr
 import { Printer, Server, ShieldCheck, SmartphoneNfc, Download, AlertTriangle, UploadCloud, Search, Save, CreditCard, RefreshCw, Wifi, Laptop, Radio, Unlock } from 'lucide-react';
 import { db } from '../store/database';
 import { buildBackup, downloadBackupFile, restoreBackup, backupToDisk } from '../store/backup';
+import { autoDiscoverMasterServer, getOwnLocalNetworkInfo, isPingFromSelf } from '../store/syncClient';
 
 export default function Config() {
   const [isMigrating, setIsMigrating] = useState(false);
@@ -91,6 +92,7 @@ export default function Config() {
       telefono: telefono || prev.telefono,
       email: email || prev.email,
       direccion: direccion || prev.direccion,
+      servidorIp: servidorIp || prev.servidorIp,
       ticketPrinterName: ticketPrinterName || prev.ticketPrinterName,
       ticketFontFamily: ticketFontFamily || prev.ticketFontFamily,
       ticketFontWeight: ticketFontWeight || prev.ticketFontWeight,
@@ -105,7 +107,7 @@ export default function Config() {
       ticketWordWrap: ticketWordWrap !== false,
       ticketShowLogo: ticketShowLogo !== false
     }));
-  }, [nombreNegocio, rfc, eslogan, telefono, email, direccion, ticketPrinterName, ticketFontFamily, ticketFontWeight, ticketTitleSize, ticketDetailSize, ticketFontSize, ticketTotalSize, ticketWidth, ticketCharsPerLine, ticketFeedLines, ticketHeaderAlign, ticketWordWrap, ticketShowLogo]);
+  }, [nombreNegocio, rfc, eslogan, telefono, email, direccion, servidorIp, ticketPrinterName, ticketFontFamily, ticketFontWeight, ticketTitleSize, ticketDetailSize, ticketFontSize, ticketTotalSize, ticketWidth, ticketCharsPerLine, ticketFeedLines, ticketHeaderAlign, ticketWordWrap, ticketShowLogo]);
 
 function resolvePx(val: any, defaultPx: number): string {
   if (!val) return `${defaultPx}px`;
@@ -438,10 +440,24 @@ function parseNum(val: any, defaultNum: number): number {
   // MIGRACIÓN TITAN POS (Lo usaremos para el botón "Restaurar Respaldo" si es Titan, o dejaremos que "Restaurar Respaldo" sea inteligente)
 
   
+  const handleAutoFindMaster = async () => {
+    setTestConnStatus('LOADING');
+    setTestConnMsg('🔍 Buscando automáticamente la IP real de Caja 1 en la red local...');
+    const res = await autoDiscoverMasterServer(true);
+    if (res.found && res.hostPort) {
+      setLocalSettings(prev => ({ ...prev, servidorIp: res.hostPort! }));
+      setTestConnStatus('SUCCESS');
+      setTestConnMsg(`✅ ¡Caja 1 encontrada y actualizada automáticamente! IP: ${res.hostPort} (${res.productsCount || 0} productos).`);
+    } else {
+      setTestConnStatus('ERROR');
+      setTestConnMsg(`❌ ${res.message || 'No se detectó Caja 1 en la red. Verifica que la PC Principal esté encendida con NEXUS POS abierto.'}`);
+    }
+  };
+
   const handleTestConnection = async () => {
     const ip = (localSettings.servidorIp || '').trim();
     if (!ip) {
-      alert('Ingresa la dirección IP de la Caja 1 Principal (ejemplo: 192.168.1.15:3008)');
+      await handleAutoFindMaster();
       return;
     }
     setTestConnStatus('LOADING');
@@ -451,7 +467,7 @@ function parseNum(val: any, defaultNum: number): number {
       if (!cleanIp.includes(':')) cleanIp = `${cleanIp}:3008`;
       const baseUrl = cleanIp.startsWith('http') ? cleanIp : `http://${cleanIp}`;
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 4000);
+      const timer = setTimeout(() => controller.abort(), 3000);
       let res = await fetch(`${baseUrl}/api/health`, { signal: controller.signal }).catch(() => null);
       if (!res || !res.ok) {
         res = await fetch(`${baseUrl}/api/ping`, { signal: controller.signal }).catch(() => null);
@@ -459,19 +475,44 @@ function parseNum(val: any, defaultNum: number): number {
       clearTimeout(timer);
       if (!res || !res.ok) throw new Error(`HTTP ${res?.status || 'Error'}`);
       const data = await res.json();
+      const netInfo = await getOwnLocalNetworkInfo();
+      const hitEmptySelf = isPingFromSelf(data, netInfo.selfIps, cleanIp) && (Number(data.productsCount) || 0) === 0;
+      if (hitEmptySelf) {
+        setTestConnMsg('⚠️ Esa IP pertenece a esta misma PC secundaria. Buscando automáticamente la Caja 1...');
+        const autoRes = await autoDiscoverMasterServer(true);
+        if (autoRes.found && autoRes.hostPort) {
+          setLocalSettings(prev => ({ ...prev, servidorIp: autoRes.hostPort! }));
+          setTestConnStatus('SUCCESS');
+          setTestConnMsg(`✅ ¡IP corregida automáticamente a Caja 1 (${autoRes.hostPort})! ${autoRes.productsCount || 0} productos disponibles.`);
+          return;
+        }
+      }
       setTestConnStatus('SUCCESS');
       setTestConnMsg(`✅ ¡Conexión Exitosa! Servidor Caja 1 ONLINE${data.productsCount !== undefined ? ` (${data.productsCount} productos disponibles)` : ' y respondiendo'}.`);
     } catch (err: any) {
+      setTestConnMsg(`🔄 ${ip} no respondió. Buscando si la Caja 1 cambió de IP...`);
+      const autoRes = await autoDiscoverMasterServer(true);
+      if (autoRes.found && autoRes.hostPort) {
+        setLocalSettings(prev => ({ ...prev, servidorIp: autoRes.hostPort! }));
+        setTestConnStatus('SUCCESS');
+        setTestConnMsg(`✅ ¡Nueva IP detectada y actualizada automáticamente! Conectado a ${autoRes.hostPort} (${autoRes.productsCount || 0} productos).`);
+        return;
+      }
       setTestConnStatus('ERROR');
-      setTestConnMsg(`❌ No se pudo conectar con ${ip}. Verifica que la Caja 1 esté encendida, con el sistema abierto y en la misma red local.`);
+      setTestConnMsg(`❌ No se pudo conectar con ${ip} ni detectar otra Caja 1 en red. Verifica que la Caja 1 esté encendida, con NEXUS POS abierto y en la misma red Wi-Fi/LAN.`);
     }
   };
 
   const handleSyncCatalogFromMaster = async () => {
-    const ip = (localSettings.servidorIp || '').trim();
+    let ip = (localSettings.servidorIp || '').trim();
     if (!ip) {
-      alert('Ingresa la dirección IP de la Caja 1 Principal');
-      return;
+      const autoRes = await autoDiscoverMasterServer(true);
+      if (!autoRes.found || !autoRes.hostPort) {
+        alert('Ingresa la dirección IP de la Caja 1 Principal o verifica que esté encendida.');
+        return;
+      }
+      ip = autoRes.hostPort;
+      setLocalSettings(prev => ({ ...prev, servidorIp: ip }));
     }
     if (!window.confirm(`¿Deseas descargar y sincronizar el catálogo de productos desde la Caja 1 (${ip})?`)) return;
     setSyncProdsStatus('LOADING');
@@ -479,13 +520,32 @@ function parseNum(val: any, defaultNum: number): number {
     try {
       let cleanIp = ip.endsWith('/') ? ip.slice(0, -1) : ip;
       if (!cleanIp.includes(':')) cleanIp = `${cleanIp}:3008`;
-      const url = cleanIp.startsWith('http') ? `${cleanIp}/api/get-master-db` : `http://${cleanIp}/api/get-master-db`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10000);
-      const res = await fetch(url, { signal: controller.signal });
-      clearTimeout(timer);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const prods = await res.json();
+      let baseUrl = cleanIp.startsWith('http') ? cleanIp : `http://${cleanIp}`;
+      let prods: any = null;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        const res = await fetch(`${baseUrl}/api/get-master-db`, { signal: controller.signal });
+        clearTimeout(timer);
+        if (res.ok) prods = await res.json();
+      } catch {}
+
+      if (!Array.isArray(prods) || prods.length === 0) {
+        setSyncProdsMsg('🔄 Buscando automáticamente si Caja 1 cambió de IP...');
+        const autoRes = await autoDiscoverMasterServer(true);
+        if (autoRes.found && autoRes.hostPort) {
+          ip = autoRes.hostPort;
+          setLocalSettings(prev => ({ ...prev, servidorIp: ip }));
+          baseUrl = `http://${ip}`;
+          const controller2 = new AbortController();
+          const timer2 = setTimeout(() => controller2.abort(), 10000);
+          const res2 = await fetch(`${baseUrl}/api/get-master-db`, { signal: controller2.signal });
+          clearTimeout(timer2);
+          if (!res2.ok) throw new Error(`HTTP ${res2.status}`);
+          prods = await res2.json();
+        }
+      }
+
       if (!Array.isArray(prods) || prods.length === 0) {
         setSyncProdsStatus('ERROR');
         setSyncProdsMsg('⚠️ La Caja 1 no devolvió productos en su catálogo.');
@@ -499,7 +559,7 @@ function parseNum(val: any, defaultNum: number): number {
         cost: Number(p.cost) || 0
       })));
       setSyncProdsStatus('SUCCESS');
-      setSyncProdsMsg(`✅ ¡Catálogo Sincronizado! Se descargaron y actualizaron ${prods.length} productos desde la Caja 1.`);
+      setSyncProdsMsg(`✅ ¡Catálogo Sincronizado desde ${ip}! Se descargaron y actualizaron ${prods.length} productos.`);
     } catch (err: any) {
       setSyncProdsStatus('ERROR');
       setSyncProdsMsg(`❌ Error al sincronizar catálogo: ${err.message || 'Verifica la IP de la Caja 1'}.`);
@@ -1080,14 +1140,19 @@ function parseNum(val: any, defaultNum: number): number {
               </div>
             ) : (
               <div className="bg-[#050b14]/70 border border-blue-500/30 rounded-2xl p-4 mb-4 space-y-3">
-                <div className="flex items-center gap-2">
-                  <Wifi className="w-4 h-4 text-blue-400" />
-                  <span className="text-xs font-black text-blue-400 uppercase tracking-wider">
-                    CONEXIÓN A CAJA 1 (SERVIDOR CENTRAL)
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Wifi className="w-4 h-4 text-blue-400" />
+                    <span className="text-xs font-black text-blue-400 uppercase tracking-wider">
+                      CONEXIÓN A CAJA 1 (SERVIDOR CENTRAL)
+                    </span>
+                  </div>
+                  <span className="text-[9px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full font-black uppercase">
+                    🔄 AUTO-IP ACTIVO
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-300 leading-relaxed">
-                  Escribe la dirección IP de la <strong>Caja 1 Principal</strong> para sincronizar catálogo de productos y enviar ventas automáticamente en tiempo real.
+                  Escribe la dirección IP de la <strong>Caja 1 Principal</strong> o presiona <strong>Buscar Caja 1 Auto</strong>. Si el módem cambia la IP, esta caja la detectará y actualizará automáticamente.
                 </p>
                 <div>
                   <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">
@@ -1101,12 +1166,22 @@ function parseNum(val: any, defaultNum: number): number {
                       setLocalSettings(prev => ({ ...prev, servidorIp: val }));
                       setSettings({ servidorIp: val });
                     }}
-                    placeholder="192.168.1.50:3008"
+                    placeholder="192.168.100.38:3008"
                     className="w-full bg-[#030712] border border-nexus-700 text-emerald-400 font-mono font-black text-sm px-4 py-2.5 rounded-xl focus:border-blue-500 outline-none"
                   />
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleAutoFindMaster}
+                    disabled={testConnStatus === 'LOADING'}
+                    className="bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-300 py-2.5 px-3 rounded-xl font-black text-[11px] uppercase tracking-wider flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Radio className={`w-3.5 h-3.5 ${testConnStatus === 'LOADING' ? 'animate-pulse' : ''}`} />
+                    Buscar Caja 1 Auto
+                  </button>
+
                   <button
                     type="button"
                     onClick={handleTestConnection}
@@ -1114,7 +1189,7 @@ function parseNum(val: any, defaultNum: number): number {
                     className="bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 py-2.5 px-3 rounded-xl font-black text-[11px] uppercase tracking-wider flex items-center justify-center gap-2 transition-colors cursor-pointer"
                   >
                     <Search className="w-3.5 h-3.5" />
-                    {testConnStatus === 'LOADING' ? 'Probando Conexión...' : 'Probar Conexión'}
+                    {testConnStatus === 'LOADING' ? 'Probando...' : 'Probar Conexión'}
                   </button>
 
                   <button

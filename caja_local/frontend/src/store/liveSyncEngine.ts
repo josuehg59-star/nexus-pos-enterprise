@@ -1,7 +1,12 @@
 import { create } from 'zustand';
 import { db } from './database';
 import { useSettings } from './useSettings';
-import { getSyncServerBaseUrl, sendSaleToMaster } from './syncClient';
+import {
+  getSyncServerBaseUrl,
+  getOwnLocalNetworkInfo,
+  isPingFromSelf,
+  autoDiscoverMasterServer,
+} from './syncClient';
 import { productIndex } from './productIndex';
 
 export interface LiveSyncState {
@@ -10,7 +15,7 @@ export interface LiveSyncState {
   lastSyncTime: number;
   pendingOfflineCount: number;
   lastMessage: string;
-  setOnline: (online: boolean, msg?: string) => void;
+  setOnline: (online: boolean, msg?: string, url?: string) => void;
   setPendingCount: (count: number) => void;
 }
 
@@ -20,8 +25,9 @@ export const useLiveSyncStore = create<LiveSyncState>((set) => ({
   lastSyncTime: 0,
   pendingOfflineCount: 0,
   lastMessage: 'Inicializando red...',
-  setOnline: (online, msg) => set((state) => ({ 
+  setOnline: (online, msg, url) => set((state) => ({ 
     isOnline: online, 
+    serverUrl: url !== undefined ? url : state.serverUrl,
     lastMessage: msg !== undefined ? msg : (online ? 'Servidor 3008 Activo' : 'Modo Local'),
     lastSyncTime: online ? Date.now() : state.lastSyncTime 
   })),
@@ -30,6 +36,9 @@ export const useLiveSyncStore = create<LiveSyncState>((set) => ({
 
 let syncIntervalTimer: any = null;
 let isSyncing = false;
+let consecutiveFailures = 0;
+let lastDiscoveryAttempt = 0;
+let cachedSelfIps: Set<string> | null = null;
 
 function getLastEventId(): number {
   try {
@@ -52,35 +61,86 @@ export async function runPcSyncCycle(): Promise<void> {
   isSyncing = true;
 
   try {
-    const baseUrl = getSyncServerBaseUrl();
-    const { cajaNombre, rolCaja } = useSettings.getState();
+    let baseUrl = getSyncServerBaseUrl();
+    const { cajaNombre, rolCaja, servidorIp } = useSettings.getState();
     const currentCajaName = cajaNombre || (rolCaja === 'PRINCIPAL' ? 'CAJA 1 - PRINCIPAL' : 'CAJA SECUNDARIA');
+
+    if (rolCaja === 'SECUNDARIA' && !cachedSelfIps) {
+      try {
+        const info = await getOwnLocalNetworkInfo();
+        cachedSelfIps = info.selfIps;
+      } catch {}
+    }
 
     // 1. PING DE SALUD AL SERVIDOR (PUERTO 3008)
     const pingController = new AbortController();
-    const pingTimer = setTimeout(() => pingController.abort(), 2500);
+    const pingTimer = setTimeout(() => pingController.abort(), 2200);
     let pingOk = false;
     let latestServerEventId = 0;
+    let pointedToEmptySelf = false;
 
     try {
-      const pingRes = await fetch(`${baseUrl}/api/ping`, { signal: pingController.signal });
+      const pingRes = await fetch(`${baseUrl}/api/ping`, { signal: pingController.signal, cache: 'no-store' });
       clearTimeout(pingTimer);
       if (pingRes.ok) {
         const pingData = await pingRes.json().catch(() => ({}));
-        pingOk = true;
-        latestServerEventId = Number(pingData.latestEventId) || 0;
+        const hasMasterData = Boolean(pingData.hasMasterData || (Number(pingData.productsCount) || 0) > 0);
+        const hitSelf = rolCaja === 'SECUNDARIA' && cachedSelfIps && isPingFromSelf(pingData, cachedSelfIps, baseUrl);
+        if (hitSelf && !hasMasterData) {
+          pointedToEmptySelf = true;
+        } else {
+          pingOk = true;
+          consecutiveFailures = 0;
+          latestServerEventId = Number(pingData.latestEventId) || 0;
+          if (rolCaja === 'SECUNDARIA' && pingData.hostname) {
+            try { localStorage.setItem('nexus_servidorHostname', pingData.hostname); } catch {}
+          }
+        }
       }
     } catch (e) {
       clearTimeout(pingTimer);
     }
 
     if (!pingOk) {
-      useLiveSyncStore.getState().setOnline(false, `Servidor ${baseUrl.replace(/^https?:\/\//, '')} desconectado`);
-      isSyncing = false;
-      return;
-    }
+      consecutiveFailures++;
+      const now = Date.now();
+      const shouldAutoDiscover =
+        rolCaja === 'SECUNDARIA' &&
+        (pointedToEmptySelf || consecutiveFailures >= 2 || !servidorIp || servidorIp.startsWith('127.0.0.1')) &&
+        now - lastDiscoveryAttempt > 15000;
 
-    useLiveSyncStore.getState().setOnline(true, `Enlace red multi-caja activo (:3008)`);
+      if (shouldAutoDiscover) {
+        lastDiscoveryAttempt = now;
+        useLiveSyncStore.getState().setOnline(false, 'Buscando nueva IP de Caja 1 en la red...');
+        const discovered = await autoDiscoverMasterServer(true);
+        if (discovered.found && discovered.hostPort) {
+          baseUrl = getSyncServerBaseUrl();
+          pingOk = true;
+          consecutiveFailures = 0;
+          useLiveSyncStore.getState().setOnline(
+            true,
+            `IP Caja 1 actualizada auto -> ${discovered.hostPort}`,
+            discovered.hostPort
+          );
+        }
+      }
+
+      if (!pingOk) {
+        useLiveSyncStore.getState().setOnline(
+          false,
+          `Servidor ${baseUrl.replace(/^https?:\/\//, '')} desconectado`,
+          baseUrl.replace(/^https?:\/\//, '')
+        );
+        isSyncing = false;
+        return;
+      }
+    } else {
+      useLiveSyncStore.getState().setOnline(
+        true,
+        `Enlace red multi-caja activo (:3008)`,
+        baseUrl.replace(/^https?:\/\//, '')
+      );
+    }
 
     // 2. RECIBIR EVENTOS DE VENTAS HECHAS EN CELULAR O CAJAS SECUNDARIAS
     let lastId = getLastEventId();

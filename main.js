@@ -34,6 +34,16 @@ function startSyncServer() {
     const workDir = realServerPath ? path.dirname(realServerPath) : process.cwd();
 
     if (realServerPath) {
+      const startInProcessFallback = () => {
+        try {
+          require(realServerPath);
+          console.log(`🚀 [NEXUS ELECTRON] Servidor 3008 iniciado en proceso Electron: ${realServerPath}`);
+        } catch (err) {
+          console.error('Error iniciando fallback interno 3008:', err);
+          serverLaunched = false;
+        }
+      };
+
       try {
         syncProcess = spawn(nodeBinary, [realServerPath], {
           cwd: workDir,
@@ -41,34 +51,47 @@ function startSyncServer() {
           windowsHide: true,
           stdio: 'ignore'
         });
+        syncProcess.on('error', () => {
+          startInProcessFallback();
+        });
+        syncProcess.on('exit', (code) => {
+          if (code !== 0) {
+            serverLaunched = false;
+          }
+        });
         syncProcess.unref();
         console.log(`🚀 [NEXUS ELECTRON] Servidor Node background activo en silencio (Firewall OK): ${realServerPath}`);
       } catch (e) {
         console.error('Error lanzando proceso node background:', e);
-        try {
-          require(realServerPath);
-        } catch (err) {}
+        startInProcessFallback();
       }
     }
   }
 
-  // Comprobar si ya está respondiendo en puerto 3008
-  const checkReq = http.get('http://127.0.0.1:3008/api/ping', (res) => {
-    if (res.statusCode === 200) {
-      console.log('✅ [NEXUS] Servidor de sincronización 3008 ya está activo y respondiendo.');
-    } else {
+  function ensureServerAlive() {
+    const checkReq = http.get('http://127.0.0.1:3008/api/ping', (res) => {
+      if (res.statusCode === 200) {
+        res.resume();
+      } else {
+        serverLaunched = false;
+        launchBackgroundServer();
+      }
+    });
+
+    checkReq.on('error', () => {
+      serverLaunched = false;
       launchBackgroundServer();
-    }
-  });
+    });
 
-  checkReq.on('error', () => {
-    launchBackgroundServer();
-  });
+    checkReq.setTimeout(1500, () => {
+      checkReq.destroy();
+      serverLaunched = false;
+      launchBackgroundServer();
+    });
+  }
 
-  checkReq.setTimeout(1000, () => {
-    checkReq.destroy();
-    launchBackgroundServer();
-  });
+  ensureServerAlive();
+  setInterval(ensureServerAlive, 30000);
 }
 
 function createWindow() {

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { ArrowDownCircle, RefreshCw, X, Sparkles, CheckCircle } from 'lucide-react';
 
-export const CURRENT_APP_VERSION = '2.0.1';
+export const CURRENT_APP_VERSION = '2.0.2';
 const UPDATE_CHECK_URL = 'https://raw.githubusercontent.com/josuehg59-star/nexus-pos-enterprise/main/version.json';
 
 interface VersionInfo {

@@ -1110,7 +1110,9 @@ const server = http.createServer((req, res) => {
 
   // 0. HEALTH CHECK / PING ENPOINT
   if (url === '/api/ping' || url === '/ping' || url === '/api/health' || url === '/health') {
+    const { data: masterData } = readMasterJSON();
     const prodsCount = getMasterProducts().length;
+    const ticketsCount = Array.isArray(masterData && masterData.tickets) ? masterData.tickets.length : 0;
     const detectedIps = [];
     const nets = os.networkInterfaces();
     for (const name of Object.keys(nets)) {
@@ -1119,14 +1121,18 @@ const server = http.createServer((req, res) => {
       }
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ 
-      status: 'ONLINE', 
+    return res.end(JSON.stringify({
+      status: 'ONLINE',
       role: 'MASTER',
-      serverTime: Date.now(), 
+      hostname: os.hostname(),
+      serverTime: Date.now(),
+      latestEventId: syncEventCounter,
       productsCount: prodsCount,
+      ticketsCount: ticketsCount,
+      hasMasterData: prodsCount > 0 || ticketsCount > 0,
       ips: detectedIps,
-      primaryIp: detectedIps[0] ? `${detectedIps[0]}:3008` : '127.0.0.1:3008',
-      message: 'Servidor Principal NEXUS 3008 activo y respondiendo' 
+      primaryIp: detectedIps[0] ? (detectedIps[0] + ':3008') : '127.0.0.1:3008',
+      message: 'Servidor Principal NEXUS 3008 activo y respondiendo'
     }));
   }
 
