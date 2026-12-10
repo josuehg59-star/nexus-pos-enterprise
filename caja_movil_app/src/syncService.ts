@@ -1,5 +1,10 @@
-import { db } from './store/database';
-import { getSyncServerBaseUrl, downloadProductsFromMaster, sendSaleToMaster } from './store/syncClient';
+import {
+  getSyncServerBaseUrl,
+  setMasterServerIp,
+  downloadProductsFromMaster,
+  flushOfflineSyncQueue,
+  autoDiscoverMasterServer,
+} from './store/syncClient';
 
 // Lee la IP del servidor guardada o por defecto
 export function getServerUrl(): string {
@@ -7,11 +12,7 @@ export function getServerUrl(): string {
 }
 
 export function setServerUrl(url: string) {
-  let clean = url.trim();
-  if (clean.endsWith('/')) clean = clean.slice(0, -1);
-  if (!clean.startsWith('http')) clean = `http://${clean}`;
-  localStorage.setItem('nexus_server_url', clean);
-  localStorage.setItem('nexus_servidorIp', clean.replace(/^https?:\/\//, ''));
+  setMasterServerIp(url);
 }
 
 // Sincroniza productos desde el servidor PC hacia el Móvil (directo a db.products)
@@ -19,25 +20,18 @@ export async function syncProductsFromPC(): Promise<{ success: boolean; count: n
   return await downloadProductsFromMaster();
 }
 
-// Envía ventas pendientes hechas en el celular hacia la PC
+// Envía ventas y movimientos pendientes hechos en el celular hacia la PC (con auto-detección de IP si cambió)
 export async function pushSalesToPC(): Promise<{ success: boolean; synced: number; error?: string }> {
   try {
-    const allTickets = await db.tickets.toArray();
-    const pendingSales = allTickets.filter(t => !t.synced);
-    if (pendingSales.length === 0) return { success: true, synced: 0 };
-
-    let count = 0;
-    for (const ticket of pendingSales) {
-      const ok = await sendSaleToMaster(ticket);
-      if (ok) {
-        if (ticket.id) {
-          await db.tickets.update(ticket.id, { synced: true });
-        }
-        count++;
+    let { syncedCount, remainingCount } = await flushOfflineSyncQueue(true);
+    if (remainingCount > 0) {
+      const disc = await autoDiscoverMasterServer(true);
+      if (disc.found) {
+        const retry = await flushOfflineSyncQueue(true);
+        syncedCount += retry.syncedCount;
       }
     }
-
-    return { success: true, synced: count };
+    return { success: true, synced: syncedCount };
   } catch (err: any) {
     console.error('Error enviando ventas a PC:', err);
     return { success: false, synced: 0, error: err.message };

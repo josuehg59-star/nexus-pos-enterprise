@@ -91,7 +91,18 @@ function startSyncServer() {
   }
 
   ensureServerAlive();
-  setInterval(ensureServerAlive, 30000);
+  setInterval(ensureServerAlive, 15000);
+
+  // Asegurar silenciosamente reglas de firewall si el proceso corre con permisos suficientes
+  try {
+    const { exec } = require('child_process');
+    exec('netsh advfirewall firewall show rule name="NEXUS_POS_UDP_3009"', { windowsHide: true }, (err, stdout) => {
+      if (err || !stdout || stdout.includes('No rules') || stdout.includes('Ninguna regla')) {
+        exec('netsh advfirewall firewall add rule name="NEXUS_POS_3008" dir=in action=allow protocol=TCP localport=3008 profile=any enable=yes', { windowsHide: true }, () => {});
+        exec('netsh advfirewall firewall add rule name="NEXUS_POS_UDP_3009" dir=in action=allow protocol=UDP localport=3009 profile=any enable=yes', { windowsHide: true }, () => {});
+      }
+    });
+  } catch (_) {}
 }
 
 function createWindow() {

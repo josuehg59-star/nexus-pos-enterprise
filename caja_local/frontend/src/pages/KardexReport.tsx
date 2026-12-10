@@ -95,6 +95,7 @@ export default function KardexReport() {
   const [fechaInicio, setFechaInicio] = useState('');
   const [fechaFin, setFechaFin] = useState('');
   const [tipoFilter, setTipoFilter] = useState<string>('TODOS');
+  const [cajaFilter, setCajaFilter] = useState<string>('TODAS');
   const [displayLimit, setDisplayLimit] = useState(300);
   const [suggestions, setSuggestions] = useState<any[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
@@ -228,7 +229,7 @@ export default function KardexReport() {
 
   useEffect(() => {
     setDisplayLimit(search.trim() ? 500 : 150);
-  }, [search, fechaInicio, fechaFin, tipoFilter]);
+  }, [search, fechaInicio, fechaFin, tipoFilter, cajaFilter]);
 
   const textFilteredMovements = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -241,12 +242,28 @@ export default function KardexReport() {
         (m.sku && String(m.sku).toLowerCase().includes(query)) ||
         (m.tipo && String(m.tipo).toLowerCase().includes(query)) ||
         (m.proveedor && String(m.proveedor).toLowerCase().includes(query)) ||
-        (m.folio && String(m.folio).toLowerCase().includes(query));
+        (m.folio && String(m.folio).toLowerCase().includes(query)) ||
+        (m.caja && String(m.caja).toLowerCase().includes(query)) ||
+        (m.usuario && String(m.usuario).toLowerCase().includes(query)) ||
+        (m.detalles && String(m.detalles).toLowerCase().includes(query));
 
       const matchDate = (!fechaInicio && !fechaFin) || (m.ts >= startTs && m.ts <= endTs);
-      return matchSearch && matchDate;
+
+      let matchTerminal = true;
+      if (cajaFilter !== 'TODAS') {
+        const mc = String(m.caja || '').trim().toUpperCase();
+        if (cajaFilter === 'PRINCIPAL') {
+          matchTerminal = !mc || mc.includes('PRINCIPAL') || /CAJA\s*1(?!\d)/.test(mc);
+        } else if (cajaFilter === 'MOVIL') {
+          matchTerminal = mc.includes('MOVIL') || mc.includes('MÓVIL') || mc.includes('CELULAR') || mc.includes('ANDROID');
+        } else {
+          matchTerminal = mc === cajaFilter || new RegExp(`^${cajaFilter}(?!\\d)`).test(mc);
+        }
+      }
+
+      return matchSearch && matchDate && matchTerminal;
     }).sort((a, b) => (b.ts || 0) - (a.ts || 0));
-  }, [allMovements, search, fechaInicio, fechaFin]);
+  }, [allMovements, search, fechaInicio, fechaFin, cajaFilter]);
 
   const filteredMovements = useMemo(() => {
     if (tipoFilter === 'ENTRADA') {
@@ -287,6 +304,8 @@ export default function KardexReport() {
     if (filteredMovements.length === 0) return alert('No hay movimientos para exportar.');
     const ws = XLSX.utils.json_to_sheet(filteredMovements.map(m => ({
       FECHA: m.fecha,
+      CAJA: m.caja || 'CAJA 1 - PRINCIPAL',
+      USUARIO: m.usuario || 'ADMINISTRADOR',
       TIPO: m.tipo,
       SKU: m.sku,
       DESCRIPCION: m.productName,
@@ -297,7 +316,8 @@ export default function KardexReport() {
       PRECIO: m.precio ?? m.precioVenta ?? 0,
       TOTAL: m.total,
       FOLIO: m.folio || '',
-      PROVEEDOR: m.proveedor || ''
+      PROVEEDOR: m.proveedor || '',
+      DETALLES: m.detalles || ''
     })));
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Kardex');
@@ -393,6 +413,27 @@ export default function KardexReport() {
           <input type="date" value={fechaFin} onChange={e => setFechaFin(e.target.value)} className="bg-nexus-900 border border-nexus-700 text-white px-4 py-3 rounded-xl font-bold focus:border-blue-500 outline-none text-xs" />
         </div>
         <div>
+          <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-2">CAJA / TERMINAL</label>
+          <select
+            value={cajaFilter}
+            onChange={e => setCajaFilter(e.target.value)}
+            className="bg-nexus-900 border border-nexus-700 text-white px-3 py-3 rounded-xl font-bold focus:border-blue-500 outline-none text-xs"
+          >
+            <option value="TODAS">🖥️ TODAS LAS CAJAS</option>
+            <option value="PRINCIPAL">👑 CAJA 1 - PRINCIPAL</option>
+            <option value="MOVIL">📱 APP CELULAR / MÓVIL</option>
+            <option value="CAJA 2">💻 CAJA 2</option>
+            <option value="CAJA 3">💻 CAJA 3</option>
+            <option value="CAJA 4">💻 CAJA 4</option>
+            <option value="CAJA 5">💻 CAJA 5</option>
+            <option value="CAJA 6">💻 CAJA 6</option>
+            <option value="CAJA 7">💻 CAJA 7</option>
+            <option value="CAJA 8">💻 CAJA 8</option>
+            <option value="CAJA 9">💻 CAJA 9</option>
+            <option value="CAJA 10">💻 CAJA 10</option>
+          </select>
+        </div>
+        <div>
           <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-2">TIPO MOVIMIENTO</label>
           <select 
             value={tipoFilter} 
@@ -410,7 +451,7 @@ export default function KardexReport() {
         <button onClick={() => { setShowSuggestions(false); }} className="bg-[#2a68ff] hover:bg-[#1a55e6] text-white px-5 py-3 rounded-xl font-black text-xs uppercase flex items-center gap-2 transition-colors h-[46px] shadow-lg shadow-blue-600/20">
           <Search className="w-4 h-4" /> BUSCAR
         </button>
-        <button onClick={() => { setSearch(''); setFechaInicio(''); setFechaFin(''); setTipoFilter('TODOS'); }} className="bg-nexus-800 hover:bg-nexus-700 text-slate-300 px-4 py-3 rounded-xl font-black text-xs uppercase flex items-center gap-2 transition-colors h-[46px]">
+        <button onClick={() => { setSearch(''); setFechaInicio(''); setFechaFin(''); setTipoFilter('TODOS'); setCajaFilter('TODAS'); }} className="bg-nexus-800 hover:bg-nexus-700 text-slate-300 px-4 py-3 rounded-xl font-black text-xs uppercase flex items-center gap-2 transition-colors h-[46px]">
           <RefreshCcw className="w-4 h-4" /> LIMPIAR
         </button>
       </div>
@@ -494,6 +535,7 @@ export default function KardexReport() {
             <thead className="bg-[#0b1120] border-b border-[#1e293b] sticky top-0 z-10 font-black text-[10px] text-slate-500 uppercase tracking-widest">
               <tr>
                 <th className="p-4">FECHA</th>
+                <th className="p-4">CAJA / USUARIO</th>
                 <th className="p-4">FOLIO</th>
                 <th className="p-4 text-center">TIPO</th>
                 <th className="p-4">SKU</th>
@@ -508,7 +550,7 @@ export default function KardexReport() {
             <tbody className="divide-y divide-[#1e293b]/50 text-white">
               {visibleMovements.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="py-20 text-center text-slate-400 font-bold">
+                  <td colSpan={11} className="py-20 text-center text-slate-400 font-bold">
                     <div className="flex flex-col items-center justify-center gap-2">
                       <p className="text-white text-sm font-black uppercase tracking-wider">
                         {allMovements.length === 0
@@ -526,6 +568,20 @@ export default function KardexReport() {
               ) : visibleMovements.map((m, idx) => (
                 <tr key={idx} className="hover:bg-[#1e293b]/30 transition-colors border-b border-[#1e293b]/30">
                   <td className="p-4 text-xs font-bold text-slate-300">{formatDisplayDate(m.fecha, m.ts)}</td>
+                  <td className="p-4">
+                    <div className="flex flex-col">
+                      <span className={`text-[10px] font-black px-2 py-0.5 rounded w-fit ${
+                        String(m.caja || '').toUpperCase().includes('MÓVIL') || String(m.caja || '').toUpperCase().includes('CELULAR')
+                          ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
+                          : (!m.caja || String(m.caja).toUpperCase().includes('PRINCIPAL'))
+                            ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                            : 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30'
+                      }`}>
+                        {m.caja || 'CAJA 1 - PRINCIPAL'}
+                      </span>
+                      {m.usuario && <span className="text-[9px] text-slate-400 font-bold mt-0.5">{m.usuario}</span>}
+                    </div>
+                  </td>
                   <td className="p-4 font-mono font-bold text-amber-400 text-xs">{m.folio || 'N/A'}</td>
                   <td className="p-4 text-center">
                     <span className={getTipoStyle(m.tipo)}>{getTipoIcon(m.tipo)}{m.tipo}</span>

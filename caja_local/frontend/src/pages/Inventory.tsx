@@ -7,6 +7,8 @@ import Barcode from 'react-barcode';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../store/database';
 import { notifyDataMutation } from '../store/backup';
+import { sendProductToMaster } from '../store/syncClient';
+import { useSettings } from '../store/useSettings';
 import * as XLSX from 'xlsx';
 
 export default function Inventory() {
@@ -348,15 +350,23 @@ export default function Inventory() {
         status: 'ACTIVO'
       };
 
+      const { cajaNombre, activeUser } = useSettings.getState();
+      const currentCaja = cajaNombre || 'CAJA 1 - PRINCIPAL';
+      const currentUsuario = activeUser?.name || 'ADMINISTRADOR';
+      const opUid = crypto.randomUUID();
+      const opIso = new Date().toISOString();
+
       if (_editId) {
         const oldProduct = await db.products.get(_editId);
         const oldStock = oldProduct?.stock ?? 0;
         const newStock = payload.stock;
+        const editFolio = 'AJUSTE-CAT-' + Date.now().toString().slice(-6);
         await db.products.update(_editId, payload);
 
         if (oldProduct && oldStock !== newStock) {
           const diff = newStock - oldStock;
           await db.kardex.add({
+            syncUid: opUid,
             fecha: new Date().toLocaleString('es-MX'),
             tipo: diff > 0 ? 'ENTRADA' : 'MERMA',
             sku: payload.sku,
@@ -365,32 +375,56 @@ export default function Inventory() {
             costo: payload.cost || 0,
             precio: payload.price || 0,
             total: Math.abs(diff) * (payload.cost || 0),
-            folio: 'AJUSTE-CAT-' + Date.now().toString().slice(-6),
+            folio: editFolio,
             proveedor: 'EDICIÓN MANUAL EN CATÁLOGO',
+            usuario: currentUsuario,
+            caja: currentCaja,
             stockAnterior: oldStock,
             stockNuevo: newStock,
-            detalles: `Ajuste manual de stock de ${oldStock} a ${newStock} piezas`
+            detalles: `Ajuste manual de stock en ${currentCaja} (${oldStock} → ${newStock} piezas)`
           });
         }
+
+        sendProductToMaster({
+          eventUid: opUid,
+          action: 'UPSERT',
+          folio: editFolio,
+          product: { ...payload, id: _editId },
+          oldStock,
+          date: opIso
+        });
       } else {
-        await db.products.add(payload);
-        if (payload.stock > 0) {
+        const altaFolio = 'ALTA-CAT-' + Date.now().toString().slice(-6);
+        const newId = await db.products.add(payload);
+        if (payload.stock !== 0) {
           await db.kardex.add({
+            syncUid: opUid,
             fecha: new Date().toLocaleString('es-MX'),
-            tipo: 'ENTRADA',
+            tipo: payload.stock > 0 ? 'ENTRADA' : 'MERMA',
             sku: payload.sku,
             productName: payload.name,
-            cantidad: payload.stock,
+            cantidad: Math.abs(payload.stock),
             costo: payload.cost || 0,
             precio: payload.price || 0,
-            total: payload.stock * (payload.cost || 0),
-            folio: 'ALTA-CAT-' + Date.now().toString().slice(-6),
+            total: Math.abs(payload.stock) * (payload.cost || 0),
+            folio: altaFolio,
             proveedor: 'ALTA DE PRODUCTO NUEVO',
+            usuario: currentUsuario,
+            caja: currentCaja,
             stockAnterior: 0,
             stockNuevo: payload.stock,
-            detalles: 'Alta de producto nuevo con existencia inicial'
+            detalles: `Alta de producto nuevo en ${currentCaja} con existencia inicial (${payload.stock})`
           });
         }
+
+        sendProductToMaster({
+          eventUid: opUid,
+          action: 'UPSERT',
+          folio: altaFolio,
+          product: { ...payload, id: newId },
+          oldStock: 0,
+          date: opIso
+        });
       }
       notifyDataMutation();
       setShowAddModal(false);
@@ -404,7 +438,43 @@ export default function Inventory() {
 
   const handleDelete = async (id: number) => {
     if (window.confirm("¿Seguro que deseas eliminar este producto?")) {
+      const prod = await db.products.get(id);
+      const { cajaNombre, activeUser } = useSettings.getState();
+      const currentCaja = cajaNombre || 'CAJA 1 - PRINCIPAL';
+      const currentUsuario = activeUser?.name || 'ADMINISTRADOR';
+      const delUid = crypto.randomUUID();
+      const delFolio = 'BAJA-CAT-' + Date.now().toString().slice(-6);
+
       await db.products.delete(id);
+      if (prod) {
+        const oldSt = prod.stock || 0;
+        await db.kardex.add({
+          syncUid: delUid,
+          fecha: new Date().toLocaleString('es-MX'),
+          tipo: 'MERMA',
+          sku: prod.sku,
+          productName: `${prod.name} (BAJA DE CATÁLOGO)`,
+          cantidad: Math.abs(oldSt),
+          costo: prod.cost || 0,
+          precio: prod.price || 0,
+          total: Math.abs(oldSt) * (prod.cost || 0),
+          folio: delFolio,
+          proveedor: 'BAJA EN CATÁLOGO',
+          usuario: currentUsuario,
+          caja: currentCaja,
+          stockAnterior: oldSt,
+          stockNuevo: 0,
+          detalles: `Producto eliminado del catálogo en ${currentCaja}`
+        });
+        sendProductToMaster({
+          eventUid: delUid,
+          action: 'DELETE',
+          folio: delFolio,
+          product: prod,
+          oldStock: oldSt,
+          date: new Date().toISOString()
+        });
+      }
       notifyDataMutation();
     }
   };

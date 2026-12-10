@@ -196,7 +196,11 @@ export const usePosStore = create<PosState>((set, get) => ({
         }, 0);
 
         const nextNum = maxNum + 1;
-        const folio = `${prefix}-${String(nextNum).padStart(4, '0')}`;
+        const nowDate = new Date();
+        const yy = String(nowDate.getFullYear()).slice(-2);
+        const mm = String(nowDate.getMonth() + 1).padStart(2, '0');
+        const dd = String(nowDate.getDate()).padStart(2, '0');
+        const folio = `${prefix}-${yy}${mm}${dd}-${String(nextNum).padStart(4, '0')}`;
 
         const earned = paymentMethod === 'MONEDERO' || !clientObj ? 0 : round2(total * 0.01);
         const fechaISO = new Date().toISOString();
@@ -226,36 +230,17 @@ export const usePosStore = create<PosState>((set, get) => ({
           camVal = Math.max(0, recVal - efec);
         }
 
-        newTicket = {
-          id: crypto.randomUUID(),
-          folio,
-          date: fechaISO,
-          total,
-          recibido: recVal,
-          cambio: camVal,
-          monedero_earned: earned,
-          paymentMethod,
-          montoEfectivo: mEfectivo,
-          montoTarjeta: mTarjeta,
-          montoTransferencia: mTransferencia,
-          metodoMixtoSecundario: mSecundario,
-          items: cart.map(i => ({ ...i, lineTotal: lineTotal(i) })),
-          synced: false,
-          clientName,
-          status: 'COMPLETADO',
-          caja: currentCaja,
-          cajero: currentCajero,
-        };
-        if (newTicket) {
-          await db.tickets.add(newTicket);
-        }
+        const ticketUuid = crypto.randomUUID();
+        const parentConversions: any[] = [];
+        const enrichedItemsMap = new Map<number, { oldStock: number; resultingStock: number }>();
 
         for (const item of cart) {
           if (!item.id || item.id < 0) continue; // recargas / servicios no llevan inventario
           const product = await db.products.get(item.id);
           if (!product) continue;
 
-          let newStock = (product.stock || 0) - item.cartQty;
+          const initialChildStock = product.stock || 0;
+          let newStock = initialChildStock - item.cartQty;
 
           // Auto-Conversión (Caja Padre -> Hijo) si el stock del hijo queda por debajo de 0
           const parentTarget = String(product.parent_sku || product.caja_padre || '').trim();
@@ -263,7 +248,6 @@ export const usePosStore = create<PosState>((set, get) => ({
           if (newStock < 0 && parentTarget && pzPerBox > 0) {
             const targetUp = parentTarget.toUpperCase();
             const matchCode = (code: any) => String(code ?? '').toUpperCase().split(',').map(s => s.trim()).includes(targetUp);
-            // El SKU puede estar guardado como texto o como número (importaciones de Excel)
             let parentProd = await db.products.where('sku').anyOf([parentTarget, ...(isNaN(Number(parentTarget)) ? [] : [Number(parentTarget)])] as any).first();
             if (!parentProd) {
               parentProd = await db.products.filter(p =>
@@ -282,15 +266,23 @@ export const usePosStore = create<PosState>((set, get) => ({
               const actualBoxesToBreak = Math.min(Math.floor(parentStock), boxesToBreak);
 
               if (actualBoxesToBreak > 0) {
-                // Descontar cajas del padre
-                await db.products.update(parentProd.id, { stock: parentStock - actualBoxesToBreak });
+                const newParentStock = parentStock - actualBoxesToBreak;
+                await db.products.update(parentProd.id, { stock: newParentStock });
 
-                // Sumar piezas al hijo
                 const addedPieces = actualBoxesToBreak * pzPerBox;
                 newStock += addedPieces;
 
-                // Registrar salida de la caja padre en Kardex
+                parentConversions.push({
+                  parentSku: parentProd.sku,
+                  parentName: parentProd.name,
+                  childSku: product.sku,
+                  childName: product.name,
+                  boxesBroken: actualBoxesToBreak,
+                  addedPieces
+                });
+
                 await db.kardex.add({
+                  syncUid: `${ticketUuid}_CONV_OUT`,
                   tipo: 'SALIDA',
                   sku: parentProd.sku,
                   productName: parentProd.name,
@@ -303,13 +295,15 @@ export const usePosStore = create<PosState>((set, get) => ({
                   total: (parentProd.cost || 0) * actualBoxesToBreak,
                   folio: `AUTO-CONV-${folio}`,
                   proveedor: `AUTO-CONVERSIÓN → ${product.name}`,
+                  usuario: currentCajero,
+                  caja: currentCaja,
                   stockAnterior: parentStock,
-                  stockNuevo: parentStock - actualBoxesToBreak,
+                  stockNuevo: newParentStock,
                   detalles: `Se abrieron ${actualBoxesToBreak} caja(s) para ${product.name}`
                 });
 
-                // Registrar entrada de piezas al hijo en Kardex
                 await db.kardex.add({
+                  syncUid: `${ticketUuid}_CONV_IN`,
                   tipo: 'ENTRADA',
                   sku: product.sku,
                   productName: product.name,
@@ -321,20 +315,27 @@ export const usePosStore = create<PosState>((set, get) => ({
                   precioVenta: product.price,
                   total: (product.cost || 0) * addedPieces,
                   folio: `AUTO-CONV-${folio}`,
-                  proveedor: `AUTO-CONVERSIÓN (${parentProd.name})`
+                  proveedor: `AUTO-CONVERSIÓN (${parentProd.name})`,
+                  usuario: currentCajero,
+                  caja: currentCaja,
+                  stockAnterior: initialChildStock,
+                  stockNuevo: initialChildStock + addedPieces,
+                  detalles: `Entrada por conversión de ${actualBoxesToBreak} caja(s) padre`
                 });
               }
             }
           }
 
-          const activeUser = useSettings.getState().activeUser?.name || 'ADMINISTRADOR';
-          const cajaNombre = useSettings.getState().cajaNombre || 'CAJA MÓVIL (CELULAR)';
-          const oldStock = product.stock || 0;
-          // Descontar inventario exactamente; si el stock estaba en 0 o menor, queda negativo para que al recibir entradas se compense con exactitud
+          const activeUser = currentCajero;
+          const cajaNombre = currentCaja;
+          const oldStock = newStock + item.cartQty;
           const finalStock = newStock;
 
           await db.products.update(item.id, { stock: finalStock });
+          enrichedItemsMap.set(item.id, { oldStock, resultingStock: finalStock });
+
           await db.kardex.add({
+            syncUid: ticketUuid,
             tipo: 'SALIDA',
             sku: item.sku,
             productName: item.name,
@@ -353,6 +354,39 @@ export const usePosStore = create<PosState>((set, get) => ({
             stockNuevo: finalStock,
             detalles: `Venta Ticket #${folio} en ${cajaNombre}`
           });
+        }
+
+        newTicket = {
+          id: ticketUuid,
+          syncUid: ticketUuid,
+          folio,
+          date: fechaISO,
+          total,
+          recibido: recVal,
+          cambio: camVal,
+          monedero_earned: earned,
+          paymentMethod,
+          montoEfectivo: mEfectivo,
+          montoTarjeta: mTarjeta,
+          montoTransferencia: mTransferencia,
+          metodoMixtoSecundario: mSecundario,
+          items: cart.map(i => {
+            const st = i.id ? enrichedItemsMap.get(i.id) : undefined;
+            return {
+              ...i,
+              lineTotal: lineTotal(i),
+              ...(st ? { oldStock: st.oldStock, resultingStock: st.resultingStock } : {})
+            };
+          }),
+          ...(parentConversions.length > 0 ? { parentConversions } : {}),
+          synced: false,
+          clientName,
+          status: 'COMPLETADO',
+          caja: currentCaja,
+          cajero: currentCajero,
+        };
+        if (newTicket) {
+          await db.tickets.add(newTicket);
         }
 
         if (clientObj?.id) {

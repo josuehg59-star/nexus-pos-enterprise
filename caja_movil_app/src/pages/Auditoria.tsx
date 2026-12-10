@@ -4,6 +4,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../store/database';
 import { notifyDataMutation } from '../store/backup';
 import { sendAuditToMaster } from '../store/syncClient';
+import { useSettings } from '../store/useSettings';
 
 export default function Auditoria() {
   const [searchQuery, setSearchQuery] = useState('');
@@ -392,14 +393,28 @@ export default function Auditoria() {
     if (!window.confirm(`¿Deseas corregir y reiniciar a 0 piezas los ${prodsNegativos.length} productos que tienen inventario negativo? Esto eliminará la distorsión del sistema y registrará un movimiento de saneamiento en el Kárdex.`)) return;
 
     const fecha = new Date().toLocaleString('es-MX');
+    const fechaIso = new Date().toISOString();
     const auditFolio = 'SANEAMIENTO-' + Date.now().toString().slice(-6);
+    const auditUid = crypto.randomUUID();
+    const { cajaNombre, activeUser } = useSettings.getState();
+    const currentCaja = cajaNombre || 'CAJA MÓVIL (CELULAR)';
+    const currentUsuario = activeUser?.name || 'ADMINISTRADOR';
+    const saneamientoItems: Array<{ id?: number; sku: string; name: string; countedQty: number; stock: number }> = [];
 
     for (const product of prodsNegativos) {
       if (product.id) {
         const oldStock = product.stock || 0;
         const diff = Math.abs(oldStock);
+        saneamientoItems.push({
+          id: product.id,
+          sku: product.sku,
+          name: product.name,
+          countedQty: 0,
+          stock: oldStock
+        });
         await db.products.update(product.id, { stock: 0 });
         await db.kardex.add({
+          syncUid: auditUid,
           fecha,
           tipo: 'ENTRADA',
           sku: product.sku,
@@ -409,10 +424,23 @@ export default function Auditoria() {
           precio: product.price || 0,
           total: diff * (product.cost || 0),
           folio: auditFolio,
-          proveedor: 'CORRECCIÓN HISTÓRICA DE INVENTARIO'
+          proveedor: 'CORRECCIÓN HISTÓRICA DE INVENTARIO',
+          usuario: currentUsuario,
+          caja: currentCaja,
+          stockAnterior: oldStock,
+          stockNuevo: 0,
+          detalles: `Saneamiento de negativo a 0 en ${currentCaja} (Folio #${auditFolio})`
         });
       }
     }
+
+    sendAuditToMaster({
+      eventUid: auditUid,
+      folio: auditFolio,
+      mode: 'SANEAMIENTO_NEGATIVOS',
+      date: fechaIso,
+      items: saneamientoItems
+    });
 
     setConteos({});
     notifyDataMutation();
@@ -428,22 +456,35 @@ export default function Auditoria() {
     let totalDifPiezas = 0;
     let totalDifDinero = 0;
     const auditFolio = 'AUD-' + Date.now().toString().slice(-6);
+    const auditUid = crypto.randomUUID();
     const fecha = new Date().toLocaleString('es-MX');
+    const fechaIso = new Date().toISOString();
+    const { cajaNombre, activeUser } = useSettings.getState();
+    const currentCaja = cajaNombre || 'CAJA MÓVIL (CELULAR)';
+    const currentUsuario = activeUser?.name || 'ADMINISTRADOR';
+    const auditItemsToSync: Array<{ id: number; sku: string; name: string; countedQty: number; stock: number }> = [];
 
     for (const [idStr, fisico] of Object.entries(conteos)) {
       const id = parseInt(idStr, 10);
       const product = await db.products.get(id);
       if (product) {
-        const diff = fisico - product.stock;
+        const oldStock = product.stock || 0;
+        auditItemsToSync.push({
+          id,
+          sku: product.sku,
+          name: product.name,
+          countedQty: fisico,
+          stock: oldStock
+        });
+        const diff = fisico - oldStock;
         if (diff !== 0) {
           totalDifPiezas += Math.abs(diff);
           totalDifDinero += Math.abs(diff) * (product.cost || 0);
 
-          // Actualizar stock real en la base de datos
           await db.products.update(id, { stock: fisico });
 
-          // Registrar movimiento en Kárdex
           await db.kardex.add({
+            syncUid: auditUid,
             fecha,
             tipo: diff > 0 ? 'ENTRADA' : 'MERMA',
             sku: product.sku,
@@ -453,7 +494,12 @@ export default function Auditoria() {
             precio: product.price || 0,
             total: Math.abs(diff) * (product.cost || 0),
             folio: auditFolio,
-            proveedor: String((product as any).supplier || (product as any).proveedor || product.supplier_id || 'AJUSTE FÍSICO AUDITORÍA')
+            proveedor: String((product as any).supplier || (product as any).proveedor || product.supplier_id || 'AJUSTE FÍSICO AUDITORÍA'),
+            usuario: currentUsuario,
+            caja: currentCaja,
+            stockAnterior: oldStock,
+            stockNuevo: fisico,
+            detalles: `Ajuste de conteo físico (${modalidad}) en ${currentCaja} (Folio #${auditFolio})`
           });
         }
       }
@@ -461,19 +507,11 @@ export default function Auditoria() {
 
     localStorage.removeItem('nexus_auditoria_conteos');
 
-    const auditItemsToSync = Object.entries(conteos).map(([idStr, fisico]) => {
-      const p = dbProducts.find(x => x.id === parseInt(idStr, 10));
-      return {
-        id: parseInt(idStr, 10),
-        sku: p ? p.sku : '',
-        name: p ? p.name : '',
-        countedQty: fisico,
-        stock: p ? p.stock : 0
-      };
-    });
     sendAuditToMaster({
+      eventUid: auditUid,
       folio: auditFolio,
       mode: modalidad,
+      date: fechaIso,
       items: auditItemsToSync
     });
 

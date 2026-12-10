@@ -5,6 +5,7 @@ import { db } from '../store/database';
 import * as XLSX from 'xlsx';
 import ReporteEntradaPDFModal, { type CompraData } from '../components/ReporteEntradaPDFModal';
 import { sendMovementToMaster } from '../store/syncClient';
+import { useSettings } from '../store/useSettings';
 
 export default function Kardex() {
   const [scanInput, setScanInput] = useState('');
@@ -227,6 +228,13 @@ export default function Kardex() {
       status: tipoMovimiento === 'DEVOLUCION' ? 'DEVOLUCION' : (tipoMovimiento === 'MERMA' ? 'MERMA' : 'COMPRA')
     };
 
+    const movementUid = crypto.randomUUID();
+    const { cajaNombre, activeUser } = useSettings.getState();
+    const currentCaja = cajaNombre || 'CAJA MÓVIL (CELULAR)';
+    const currentUsuario = activeUser?.name || 'ADMINISTRADOR';
+    (newCompra as any).caja = currentCaja;
+    (newCompra as any).usuario = currentUsuario;
+
     await db.compras.add(newCompra);
 
     // Actualizar existencias en productos y registrar Kárdex
@@ -234,7 +242,6 @@ export default function Kardex() {
       const qty = Number(item.entradaQty) || 0;
       const l = calcLine(item);
       
-      // Búsqueda robusta por ID, SKU o Nombre para evitar fallos si el item proviene de transferencia u ordenes de compra
       let dbProduct = null;
       if (item.id && !isNaN(Number(item.id))) {
         dbProduct = await db.products.get(Number(item.id));
@@ -252,7 +259,6 @@ export default function Kardex() {
       }
 
       const oldStock = Number(dbProduct?.stock) || 0;
-      // ENTRADA suma stock; MERMA y DEVOLUCIÓN A PROVEEDOR restan stock
       const delta = (tipoMovimiento === 'MERMA' || tipoMovimiento === 'DEVOLUCION') ? -qty : qty;
       const newStock = oldStock + delta;
 
@@ -269,12 +275,13 @@ export default function Kardex() {
       }
 
       const detalleTexto = tipoMovimiento === 'DEVOLUCION'
-        ? `Devolución a proveedor ${proveedor} (Folio #${finalFolio})`
+        ? `Devolución a proveedor ${proveedor} en ${currentCaja} (Folio #${finalFolio})`
         : tipoMovimiento === 'MERMA'
-          ? `Merma / baja de inventario (Folio #${finalFolio})`
-          : `Entrada / compra a proveedor ${proveedor} (Folio #${finalFolio})`;
+          ? `Merma / baja de inventario en ${currentCaja} (Folio #${finalFolio})`
+          : `Entrada / compra a proveedor ${proveedor} en ${currentCaja} (Folio #${finalFolio})`;
 
       await db.kardex.add({
+        syncUid: movementUid,
         fecha: fechaHora,
         tipo: tipoMovimiento,
         sku: item.sku || dbProduct?.sku || 'N/A',
@@ -285,6 +292,8 @@ export default function Kardex() {
         total: +l.total.toFixed(2),
         folio: finalFolio,
         proveedor: proveedor,
+        usuario: currentUsuario,
+        caja: currentCaja,
         stockAnterior: oldStock,
         stockNuevo: newStock,
         detalles: detalleTexto
@@ -304,7 +313,6 @@ export default function Kardex() {
       }
       setSourceOrderId(null);
     } else {
-      // Si el folio era tipo ENT-OC-XXXXXX, buscar si existe esa orden y marcarla recibida
       const cleanOcFolio = finalFolio.replace(/^ENT-/, '');
       if (cleanOcFolio.startsWith('OC-')) {
         try {
@@ -320,14 +328,16 @@ export default function Kardex() {
     }
 
     sendMovementToMaster({
+      eventUid: movementUid,
       tipo: tipoMovimiento as any,
       folio: finalFolio,
       proveedor: proveedor,
+      date: fechaISO,
       detalles: tipoMovimiento === 'DEVOLUCION'
-        ? `Devolución a proveedor ${proveedor} (Folio #${finalFolio})`
+        ? `Devolución a proveedor ${proveedor} en ${currentCaja} (Folio #${finalFolio})`
         : tipoMovimiento === 'MERMA'
-          ? `Merma / baja de inventario (Folio #${finalFolio})`
-          : `Entrada / compra a proveedor ${proveedor} (Folio #${finalFolio})`,
+          ? `Merma / baja de inventario en ${currentCaja} (Folio #${finalFolio})`
+          : `Entrada / compra a proveedor ${proveedor} en ${currentCaja} (Folio #${finalFolio})`,
       items: entradas.map(item => ({
         id: item.id,
         sku: item.sku,

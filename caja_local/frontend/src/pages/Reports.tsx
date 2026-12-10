@@ -1298,8 +1298,13 @@ function resolveTicketPx(val: any, defaultPx: number): string {
           }
 
           // Registro en Kardex
-          const folioStr = String(dbTicket.folio || dbTicket.id || '').substring(0, 8);
+          const returnUid = (dbTicket as any)._currentReturnUid || ((dbTicket as any)._currentReturnUid = crypto.randomUUID());
+          const { cajaNombre: retCajaNombre, activeUser: retActiveUser } = useSettings.getState();
+          const currentRetCaja = retCajaNombre || 'CAJA 1 - PRINCIPAL';
+          const currentRetUsuario = retActiveUser?.name || 'ADMINISTRADOR';
+          const folioStr = String(dbTicket.folio || dbTicket.id || '').substring(0, 14);
           await db.kardex.add({
+            syncUid: returnUid,
             fecha: new Date().toLocaleString('es-MX'),
             tipo: 'DEVOLUCION',
             sku: item.sku || prod?.sku || 'N/A',
@@ -1308,11 +1313,13 @@ function resolveTicketPx(val: any, defaultPx: number): string {
             costo: item.cost || (prod ? prod.cost : (item.price * 0.7)),
             precio: item.price || 0,
             total: aDevolver * (item.price || 0),
-            folio: String(dbTicket.folio || dbTicket.id || ''),
+            folio: `DEV-${String(dbTicket.folio || dbTicket.id || '')}`,
             proveedor: item.category || 'DEVOLUCIÓN DE CLIENTE',
+            usuario: currentRetUsuario,
+            caja: currentRetCaja,
             stockAnterior: oldStock,
             stockNuevo: newStock,
-            detalles: `Devolución de venta ${esTotal ? 'total' : 'parcial'} Ticket #${folioStr}`
+            detalles: `Devolución de venta ${esTotal ? 'total' : 'parcial'} en ${currentRetCaja} (Ticket #${folioStr})`
           });
         }
       }
@@ -1321,6 +1328,9 @@ function resolveTicketPx(val: any, defaultPx: number): string {
         alert("Selecciona al menos un producto para devolver.");
         return;
       }
+
+      const finalReturnUid = (dbTicket as any)._currentReturnUid || crypto.randomUUID();
+      delete (dbTicket as any)._currentReturnUid;
 
       dbTicket.items = itemsActualizados;
       dbTicket.total = Math.max(0, (dbTicket.total || 0) - totalMontoDevuelto);
@@ -1334,8 +1344,12 @@ function resolveTicketPx(val: any, defaultPx: number): string {
 
       await db.tickets.put(dbTicket);
       sendReturnToMaster({
+        eventUid: finalReturnUid,
+        ticketId: dbTicket.id,
         ticketFolio: dbTicket.folio ?? dbTicket.id ?? 'N/A',
+        returnFolio: `DEV-${String(dbTicket.folio ?? dbTicket.id ?? 'N/A')}`,
         esTotal,
+        date: new Date().toISOString(),
         items: returnedItemsToSync
       });
       setSelectedTicket({ ...dbTicket });

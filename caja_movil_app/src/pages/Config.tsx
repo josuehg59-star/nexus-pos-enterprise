@@ -4,7 +4,7 @@ import { compressImageFile } from '../utils/imageCompressor';
 import { useLiveQuery } from 'dexie-react-hooks';
 
 import { Printer, Server, ShieldCheck, SmartphoneNfc, Download, AlertTriangle, UploadCloud, Search, Save, CreditCard, Wifi, Radio, RefreshCw } from 'lucide-react';
-import { downloadProductsFromMaster } from '../store/syncClient';
+import { downloadProductsFromMaster, autoDiscoverMasterServer, flushOfflineSyncQueue } from '../store/syncClient';
 import { db } from '../store/database';
 import { buildBackup, downloadBackupFile, restoreBackup, backupToDisk } from '../store/backup';
 
@@ -312,10 +312,29 @@ function parseNum(val: any, defaultNum: number): number {
   // MIGRACIÓN TITAN POS (Lo usaremos para el botón "Restaurar Respaldo" si es Titan, o dejaremos que "Restaurar Respaldo" sea inteligente)
 
   
+  const handleAutoFindMaster = async () => {
+    setTestConnStatus('LOADING');
+    setTestConnMsg('🔍 Buscando automáticamente la nueva IP de Caja 1 en el Wi-Fi...');
+    const res = await autoDiscoverMasterServer(true);
+    if (res.found && res.hostPort) {
+      setLocalSettings(prev => ({ ...prev, servidorIp: res.hostPort! }));
+      const flushed = await flushOfflineSyncQueue(true);
+      setTestConnStatus('SUCCESS');
+      setTestConnMsg(
+        `✅ ¡Caja 1 encontrada automáticamente en ${res.hostPort}! (${res.productsCount || 0} productos)${
+          flushed.syncedCount > 0 ? ` • ${flushed.syncedCount} operación(es) pendientes enviadas.` : ''
+        }`
+      );
+    } else {
+      setTestConnStatus('ERROR');
+      setTestConnMsg(`❌ ${res.message || 'No se detectó Caja 1 en el Wi-Fi. Verifica que esté encendida con NEXUS POS abierto.'}`);
+    }
+  };
+
   const handleTestConnection = async () => {
     const ip = (localSettings.servidorIp || '').trim();
     if (!ip) {
-      alert('Ingresa la dirección IP de la Caja 1 Principal (ejemplo: 192.168.100.38:3008)');
+      await handleAutoFindMaster();
       return;
     }
     setTestConnStatus('LOADING');
@@ -325,7 +344,7 @@ function parseNum(val: any, defaultNum: number): number {
       if (!cleanIp.includes(':')) cleanIp = `${cleanIp}:3008`;
       const baseUrl = cleanIp.startsWith('http') ? cleanIp : `http://${cleanIp}`;
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 4000);
+      const timer = setTimeout(() => controller.abort(), 3500);
       let res = await fetch(`${baseUrl}/api/health`, { signal: controller.signal }).catch(() => null);
       if (!res || !res.ok) {
         res = await fetch(`${baseUrl}/api/ping`, { signal: controller.signal }).catch(() => null);
@@ -333,11 +352,21 @@ function parseNum(val: any, defaultNum: number): number {
       clearTimeout(timer);
       if (!res || !res.ok) throw new Error(`HTTP ${res?.status || 'Error'}`);
       const data = await res.json();
+      await flushOfflineSyncQueue(true);
       setTestConnStatus('SUCCESS');
       setTestConnMsg(`✅ ¡Conexión Exitosa! Servidor Caja 1 ONLINE${data.productsCount !== undefined ? ` (${data.productsCount} productos disponibles)` : ' y respondiendo'}.`);
     } catch (err: any) {
+      setTestConnMsg(`🔄 ${ip} no respondió. Buscando automáticamente si Caja 1 cambió de IP...`);
+      const autoRes = await autoDiscoverMasterServer(true);
+      if (autoRes.found && autoRes.hostPort) {
+        setLocalSettings(prev => ({ ...prev, servidorIp: autoRes.hostPort! }));
+        await flushOfflineSyncQueue(true);
+        setTestConnStatus('SUCCESS');
+        setTestConnMsg(`✅ ¡Nueva IP detectada automáticamente! Conectado a ${autoRes.hostPort} (${autoRes.productsCount || 0} productos).`);
+        return;
+      }
       setTestConnStatus('ERROR');
-      setTestConnMsg(`❌ No se pudo conectar con ${ip}. Verifica que la Caja 1 esté encendida, con el sistema abierto y en la misma red Wi-Fi.`);
+      setTestConnMsg(`❌ No se pudo conectar con ${ip} ni localizar Caja 1 en el Wi-Fi. Verifica que la Caja 1 esté encendida y en la misma red.`);
     }
   };
 
@@ -991,7 +1020,17 @@ function parseNum(val: any, defaultNum: number): number {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleAutoFindMaster}
+                    disabled={testConnStatus === 'LOADING'}
+                    className="bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-300 py-3 px-3 rounded-xl font-black text-[11px] uppercase tracking-wider flex items-center justify-center gap-1.5 transition-colors cursor-pointer active:scale-95"
+                  >
+                    <Radio className={`w-3.5 h-3.5 ${testConnStatus === 'LOADING' ? 'animate-pulse' : ''}`} />
+                    Buscar Caja 1 Auto
+                  </button>
+
                   <button
                     type="button"
                     onClick={handleTestConnection}

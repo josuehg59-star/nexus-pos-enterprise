@@ -81,11 +81,13 @@ export interface Compra {
 
 export interface Ticket {
   id?: string; // UUID
+  syncUid?: string;
   date: string;
   total: number;
   monedero_earned?: number;
   paymentMethod: string;
   items: any[];
+  parentConversions?: any[];
   synced: boolean; 
   clientName?: string; // added
   client?: string;
@@ -122,6 +124,7 @@ export interface CorteZ {
 
 export interface KardexMovement {
   id?: number;
+  syncUid?: string;
   fecha: string;        // ISO / local date string
   tipo: string;         // ENTRADA | SALIDA | DEVOLUCION | MERMA | AJUSTE_AUDITORIA | CORRECCION_STOCK | ALTA_PRODUCTO
   sku: string;
@@ -140,6 +143,16 @@ export interface KardexMovement {
   stockAnterior?: number;  // Stock antes del movimiento
   stockNuevo?: number;     // Stock después del movimiento
   detalles?: string;       // Motivo / notas de la acción
+}
+
+export interface SyncQueueItem {
+  id?: number;
+  eventUid: string;
+  type: 'SALE' | 'MOVEMENT' | 'AUDIT' | 'RETURN' | 'PRODUCT_SYNC';
+  endpoint: string;
+  payload: any;
+  createdAt: string;
+  attempts?: number;
 }
 
 export interface DailyCashEntry {
@@ -161,6 +174,7 @@ export class NexusDatabase extends Dexie {
   turnos!: Table<Turno, number>;
   compras!: Table<Compra, number>;
   dailyCashEntries!: Table<DailyCashEntry, number>;
+  syncQueue!: Table<SyncQueueItem, number>;
 
   constructor() {
     super('NexusDB');
@@ -186,6 +200,10 @@ export class NexusDatabase extends Dexie {
     });
     this.version(9).stores({
       dailyCashEntries: '++id, dateKey, provider, [dateKey+provider]'
+    });
+    this.version(10).stores({
+      kardex: '++id, syncUid, folio, fecha, sku, tipo, caja',
+      syncQueue: '++id, eventUid, type, createdAt'
     });
   }
 }

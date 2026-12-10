@@ -1,6 +1,7 @@
 import React, { useState, useRef } from 'react';
 import { getServerUrl, setServerUrl, syncProductsFromPC, pushSalesToPC } from '../syncService';
-import { X, RefreshCw, Server, Check, AlertCircle, Camera } from 'lucide-react';
+import { autoDiscoverMasterServer } from '../store/syncClient';
+import { X, RefreshCw, Server, Check, AlertCircle, Camera, Radio } from 'lucide-react';
 import { useSettings } from '../store/useSettings';
 import { compressImageFile } from '../utils/imageCompressor';
 
@@ -37,16 +38,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, o
     e.target.value = '';
   };
 
+  const handleAutoDetect = async () => {
+    setSyncing(true);
+    setStatusMsg({ text: '🔍 Buscando automáticamente la IP de Caja 1 en el Wi-Fi...', ok: true });
+    const disc = await autoDiscoverMasterServer(true);
+    if (disc.found && disc.hostPort) {
+      const fullUrl = `http://${disc.hostPort}`;
+      setUrl(fullUrl);
+      await pushSalesToPC();
+      const res = await syncProductsFromPC();
+      setSyncing(false);
+      setStatusMsg({
+        text: `✅ ¡Caja 1 detectada en ${disc.hostPort}! ${res.success ? `${res.count} productos sincronizados.` : ''}`,
+        ok: true
+      });
+      if (res.success) onSyncCompleted();
+    } else {
+      setSyncing(false);
+      setStatusMsg({ text: `❌ ${disc.message || 'No se localizó Caja 1 en el Wi-Fi'}`, ok: false });
+    }
+  };
+
   const handleSaveAndSync = async () => {
     setServerUrl(url);
     setSyncing(true);
     setStatusMsg(null);
 
-    // 1. Enviar ventas pendientes a la PC
+    // 1. Enviar ventas y movimientos pendientes a la PC
     await pushSalesToPC();
 
-    // 2. Descargar productos actualizados desde la PC
+    // 2. Descargar productos actualizados desde la PC (si cambió la IP, autoDiscover la actualiza)
     const res = await syncProductsFromPC();
+    setUrl(getServerUrl());
     setSyncing(false);
 
     if (res.success) {
@@ -118,6 +141,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, o
               <span>{statusMsg.text}</span>
             </div>
           )}
+
+          <button
+            type="button"
+            onClick={handleAutoDetect}
+            disabled={syncing}
+            className="w-full py-2.5 bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-300 font-black text-xs rounded-xl flex items-center justify-center gap-2 active:scale-95 transition-all"
+          >
+            <Radio className={`w-4 h-4 ${syncing ? 'animate-pulse' : ''}`} />
+            BUSCAR IP DE CAJA 1 AUTOMÁTICO
+          </button>
 
           <button
             onClick={handleSaveAndSync}

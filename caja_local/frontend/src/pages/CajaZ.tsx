@@ -171,6 +171,8 @@ export default function CajaZ() {
         if (
           kFolio.startsWith('AUD-') ||
           kFolio.startsWith('AJUSTE') ||
+          kFolio.startsWith('ALTA-') ||
+          kFolio.startsWith('CAT-') ||
           kFolio.startsWith('TEST-') ||
           kFolio.startsWith('SANEAMIENTO') ||
           kFolio.startsWith('AUTO-CONV')

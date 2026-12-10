@@ -125,7 +125,13 @@ export const useSettings = create<SettingsState>((set) => ({
       localStorage.setItem('ticketLogo', settings.logo);
     }
     if (settings.cajaNombre !== undefined) localStorage.setItem('nexus_cajaNombre', settings.cajaNombre);
-    if (settings.servidorIp !== undefined) localStorage.setItem('nexus_servidorIp', settings.servidorIp);
+    if (settings.servidorIp !== undefined) {
+      let cleanIp = settings.servidorIp.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+      if (cleanIp && !cleanIp.includes(':')) cleanIp = `${cleanIp}:3008`;
+      localStorage.setItem('nexus_servidorIp', cleanIp);
+      if (cleanIp) localStorage.setItem('nexus_server_url', `http://${cleanIp}`);
+      settings = { ...settings, servidorIp: cleanIp };
+    }
     if (settings.mercadoPagoToken !== undefined) localStorage.setItem('nexus_mercadoPagoToken', settings.mercadoPagoToken);
     if (settings.mercadoPagoDeviceId !== undefined) localStorage.setItem('nexus_mercadoPagoDeviceId', settings.mercadoPagoDeviceId);
     if (settings.terminalBancariaModo !== undefined) localStorage.setItem('nexus_terminalBancariaModo', settings.terminalBancariaModo);

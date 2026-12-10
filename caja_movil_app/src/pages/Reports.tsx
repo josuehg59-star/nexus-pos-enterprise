@@ -13,6 +13,7 @@ import {
 import * as XLSX from 'xlsx-js-style';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, LineChart, Line, PieChart, Pie, Cell, Legend } from 'recharts';
 import ReporteEntradaPDFModal, { type CompraData } from '../components/ReporteEntradaPDFModal';
+import { sendReturnToMaster } from '../store/syncClient';
 
 export function parseUniversalTimestamp(fechaVal: any): number {
   if (!fechaVal) return 0;
@@ -1041,6 +1042,11 @@ function resolveTicketPx(val: any, defaultPx: number): string {
       let tieneCambios = false;
 
       const itemsActualizados = [...(dbTicket.items || [])];
+      const returnedItemsToSync: Array<{ sku: string; name: string; qty: number; price?: number }> = [];
+      const returnUid = crypto.randomUUID();
+      const { cajaNombre: retCajaNombre, activeUser: retActiveUser } = useSettings.getState();
+      const currentRetCaja = retCajaNombre || 'CAJA MÓVIL (CELULAR)';
+      const currentRetUsuario = retActiveUser?.name || 'ADMINISTRADOR';
 
       for (let idx = 0; idx < itemsActualizados.length; idx++) {
         const item = itemsActualizados[idx];
@@ -1051,6 +1057,12 @@ function resolveTicketPx(val: any, defaultPx: number): string {
           tieneCambios = true;
           totalMontoDevuelto += aDevolver * (item.price || 0);
           item.returnedQty = (item.returnedQty || 0) + aDevolver;
+          returnedItemsToSync.push({
+            sku: item.sku || item.barcode || '',
+            name: item.name || '',
+            qty: aDevolver,
+            price: item.price || 0
+          });
 
           // Regresar stock de forma asíncrona segura
           let prod = null;
@@ -1070,8 +1082,9 @@ function resolveTicketPx(val: any, defaultPx: number): string {
           }
 
           // Registro en Kardex
-          const folioStr = String(dbTicket.folio || dbTicket.id || '').substring(0, 8);
+          const folioStr = String(dbTicket.folio || dbTicket.id || '').substring(0, 14);
           await db.kardex.add({
+            syncUid: returnUid,
             fecha: new Date().toLocaleString('es-MX'),
             tipo: 'DEVOLUCION',
             sku: item.sku || prod?.sku || 'N/A',
@@ -1080,11 +1093,13 @@ function resolveTicketPx(val: any, defaultPx: number): string {
             costo: item.cost || (prod ? prod.cost : (item.price * 0.7)),
             precio: item.price || 0,
             total: aDevolver * (item.price || 0),
-            folio: String(dbTicket.folio || dbTicket.id || ''),
+            folio: `DEV-${String(dbTicket.folio || dbTicket.id || '')}`,
             proveedor: item.category || 'DEVOLUCIÓN DE CLIENTE',
+            usuario: currentRetUsuario,
+            caja: currentRetCaja,
             stockAnterior: oldStock,
             stockNuevo: newStock,
-            detalles: `Devolución de venta ${esTotal ? 'total' : 'parcial'} Ticket #${folioStr}`
+            detalles: `Devolución de venta ${esTotal ? 'total' : 'parcial'} en ${currentRetCaja} (Ticket #${folioStr})`
           });
         }
       }
@@ -1105,6 +1120,15 @@ function resolveTicketPx(val: any, defaultPx: number): string {
       }
 
       await db.tickets.put(dbTicket);
+      sendReturnToMaster({
+        eventUid: returnUid,
+        ticketId: dbTicket.id,
+        ticketFolio: dbTicket.folio ?? dbTicket.id ?? 'N/A',
+        returnFolio: `DEV-${String(dbTicket.folio ?? dbTicket.id ?? 'N/A')}`,
+        esTotal,
+        date: new Date().toISOString(),
+        items: returnedItemsToSync
+      });
       setSelectedTicket({ ...dbTicket });
       setShowDevolucionModal(false);
       alert(`¡Devolución ${esTotal ? 'Total' : 'Parcial'} procesada con éxito! Las piezas han sido reintegradas al inventario.`);

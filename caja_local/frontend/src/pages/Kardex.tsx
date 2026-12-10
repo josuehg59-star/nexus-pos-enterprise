@@ -8,6 +8,7 @@ import { sendMovementToMaster } from '../store/syncClient';
 import { notifyDataMutation } from '../store/backup';
 import { productIndex } from '../store/productIndex';
 import { playBeepSuccess, playBeepError } from '../utils/sound';
+import { useSettings } from '../store/useSettings';
 
 export default function Kardex() {
   const [scanInput, setScanInput] = useState('');
@@ -238,13 +239,20 @@ export default function Kardex() {
       if (p.name) byName.set(String(p.name).trim().toUpperCase(), p);
     }
 
+    const movementUid = crypto.randomUUID();
+    const { cajaNombre, activeUser } = useSettings.getState();
+    const currentCaja = cajaNombre || 'CAJA 1 - PRINCIPAL';
+    const currentUsuario = activeUser?.name || 'ADMINISTRADOR';
+    (newCompra as any).caja = currentCaja;
+    (newCompra as any).usuario = currentUsuario;
+
     const productUpdates = new Map<number, any>();
     const kardexRows: any[] = [];
     const detalleTexto = tipoMovimiento === 'DEVOLUCION'
-      ? `Devolución a proveedor ${proveedor} (Folio #${finalFolio})`
+      ? `Devolución a proveedor ${proveedor} en ${currentCaja} (Folio #${finalFolio})`
       : tipoMovimiento === 'MERMA'
-        ? `Merma / baja de inventario (Folio #${finalFolio})`
-        : `Entrada / compra a proveedor ${proveedor} (Folio #${finalFolio})`;
+        ? `Merma / baja de inventario en ${currentCaja} (Folio #${finalFolio})`
+        : `Entrada / compra a proveedor ${proveedor} en ${currentCaja} (Folio #${finalFolio})`;
 
     for (const item of entradas) {
       const qty = Number(item.entradaQty) || 0;
@@ -276,6 +284,7 @@ export default function Kardex() {
       }
 
       kardexRows.push({
+        syncUid: movementUid,
         fecha: fechaHora,
         tipo: tipoMovimiento,
         sku: item.sku || dbProduct?.sku || 'N/A',
@@ -286,6 +295,8 @@ export default function Kardex() {
         total: +l.total.toFixed(2),
         folio: finalFolio,
         proveedor: proveedor,
+        usuario: currentUsuario,
+        caja: currentCaja,
         stockAnterior: oldStock,
         stockNuevo: newStock,
         detalles: detalleTexto
@@ -327,14 +338,12 @@ export default function Kardex() {
     }
 
     sendMovementToMaster({
+      eventUid: movementUid,
       tipo: tipoMovimiento as any,
       folio: finalFolio,
       proveedor: proveedor,
-      detalles: tipoMovimiento === 'DEVOLUCION'
-        ? `Devolución a proveedor ${proveedor} (Folio #${finalFolio})`
-        : tipoMovimiento === 'MERMA'
-          ? `Merma / baja de inventario (Folio #${finalFolio})`
-          : `Entrada / compra a proveedor ${proveedor} (Folio #${finalFolio})`,
+      detalles: detalleTexto,
+      date: fechaISO,
       items: entradas.map(item => ({
         id: item.id,
         sku: item.sku,
