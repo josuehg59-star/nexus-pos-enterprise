@@ -25,7 +25,7 @@ import {
 } from '../utils/purchaseForecastEngine';
 
 type Mode = 'ESTADISTICAS' | 'MINMAX' | 'MANUAL';
-type QuickFilter = 'ALL' | 'TO_ORDER' | 'URGENT' | 'CLASS_A';
+type QuickFilter = 'ALL' | 'TO_ORDER' | 'URGENT' | 'ZERO_SILENT' | 'CLASS_A';
 
 interface SupplierPref {
   coverageDays: number;
@@ -56,6 +56,7 @@ export default function SmartPurchasing() {
   const [demandBoostPct, setDemandBoostPct] = useState(0);
   const [deductInTransit, setDeductInTransit] = useState(true);
   const [includeNegados, setIncludeNegados] = useState(true);
+  const [rescueZeroStockOutages, setRescueZeroStockOutages] = useState(true);
   const [showAllForSupplier, setShowAllForSupplier] = useState(false);
   const [quickFilter, setQuickFilter] = useState<QuickFilter>('TO_ORDER');
   const [listSearch, setListSearch] = useState('');
@@ -224,8 +225,9 @@ export default function SmartPurchasing() {
     serviceLevel,
     demandBoostPct,
     deductInTransit,
-    includeNegados
-  }), [daysToAnalyze, daysToCover, leadTimeDays, serviceLevel, demandBoostPct, deductInTransit, includeNegados]);
+    includeNegados,
+    rescueZeroStockOutages
+  }), [daysToAnalyze, daysToCover, leadTimeDays, serviceLevel, demandBoostPct, deductInTransit, includeNegados, rescueZeroStockOutages]);
 
   const allForecasts = useMemo(() => {
     return computeForecasts(
@@ -273,14 +275,15 @@ export default function SmartPurchasing() {
   }, [allForecasts, providerFilter]);
 
   const providerKpis = useMemo(() => {
-    let agotados = 0, criticos = 0, reponer = 0, outdatedMinMax = 0;
+    let agotados = 0, criticos = 0, reponer = 0, outdatedMinMax = 0, zeroSilent = 0;
     for (const f of providerForecasts) {
       if (f.risk === 'AGOTADO') agotados++;
       else if (f.risk === 'CRITICO') criticos++;
       else if (f.risk === 'REPONER') reponer++;
       if (f.minMaxOutdated) outdatedMinMax++;
+      if (f.isZeroStockNoRecentSales) zeroSilent++;
     }
-    return { agotados, criticos, reponer, outdatedMinMax };
+    return { agotados, criticos, reponer, outdatedMinMax, zeroSilent };
   }, [providerForecasts]);
 
   const demandScenarios = useMemo(
@@ -325,6 +328,9 @@ export default function SmartPurchasing() {
         if (quickFilter === 'URGENT') {
           return item.forecast.risk === 'AGOTADO' || item.forecast.risk === 'CRITICO';
         }
+        if (quickFilter === 'ZERO_SILENT') {
+          return item.forecast.isZeroStockNoRecentSales;
+        }
         if (quickFilter === 'CLASS_A') {
           return item.forecast.abcClass === 'A';
         }
@@ -332,7 +338,7 @@ export default function SmartPurchasing() {
           return item.orderQty > 0 || item.forecast.risk === 'AGOTADO' || item.forecast.risk === 'CRITICO';
         }
         if (!showAllForSupplier) {
-          return item.orderQty > 0 || item.forecast.sold120d > 0 || item.forecast.negadoQty > 0;
+          return item.orderQty > 0 || item.forecast.sold120d > 0 || item.forecast.prolongedStockoutRescued || item.forecast.negadoQty > 0;
         }
         return true;
       })
@@ -1043,6 +1049,9 @@ export default function SmartPurchasing() {
                     <button onClick={() => setQuickFilter('URGENT')} className={`px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 ${quickFilter === 'URGENT' ? 'bg-rose-600/30 border border-rose-500/60 text-rose-200' : 'bg-nexus-800 text-slate-400'}`}>
                       <Flame className="w-3 h-3 text-rose-400" /> Urgentes ({providerKpis.agotados + providerKpis.criticos})
                     </button>
+                    <button onClick={() => setQuickFilter('ZERO_SILENT')} className={`px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 ${quickFilter === 'ZERO_SILENT' ? 'bg-amber-600/30 border border-amber-500/60 text-amber-200' : 'bg-nexus-800 text-slate-400'}`}>
+                      <AlertTriangle className="w-3 h-3 text-amber-400" /> Faltantes 0 ({providerKpis.zeroSilent})
+                    </button>
                     <button onClick={() => { setQuickFilter('ALL'); setShowAllForSupplier(true); }} className={`px-2 py-1 rounded-lg text-[10px] font-black ${quickFilter === 'ALL' && showAllForSupplier ? 'bg-slate-600/40 border border-slate-500 text-white' : 'bg-nexus-800 text-slate-400'}`}>
                       Todos ({providerForecasts.length})
                     </button>
@@ -1054,7 +1063,11 @@ export default function SmartPurchasing() {
                       className="bg-nexus-950 border border-nexus-700 rounded-lg px-2.5 py-1 text-xs text-white font-bold outline-none w-32"
                     />
                   </div>
-                  <div className="flex items-center gap-2 text-[10px] font-bold text-slate-300">
+                  <div className="flex items-center gap-2 text-[10px] font-bold text-slate-300 flex-wrap">
+                    <label className="flex items-center gap-1 cursor-pointer text-amber-300">
+                      <input type="checkbox" checked={rescueZeroStockOutages} onChange={e => setRescueZeroStockOutages(e.target.checked)} className="w-3.5 h-3.5" />
+                      Rescatar &gt;30d
+                    </label>
                     <label className="flex items-center gap-1 cursor-pointer">
                       <input type="checkbox" checked={deductInTransit} onChange={e => setDeductInTransit(e.target.checked)} className="w-3.5 h-3.5" />
                       Tránsito
@@ -1164,7 +1177,11 @@ export default function SmartPurchasing() {
                         </p>
                         {mode === 'ESTADISTICAS' && f && (
                           <p className="text-[10px] font-bold text-blue-300 mt-1">
-                            4M: {f.m1}→{f.m2}→{f.m3}→<strong className="text-white">{f.m4}</strong> ({f.sold120d} pz) · Proy {f.projectedDaily.toFixed(2)}/d · Meta {f.targetStock} (Seg +{Math.ceil(f.safetyStock)})
+                            {f.prolongedStockoutRescued ? (
+                              <span className="text-amber-300">🔄 Faltante {f.daysSinceLastSale}d (Antes {f.inStockMonthlyAvg.toFixed(1)}/mes) · Meta {f.targetStock} pz</span>
+                            ) : (
+                              <>4M: {f.m1}→{f.m2}→{f.m3}→<strong className="text-white">{f.m4}</strong> ({f.sold120d} pz) · Proy {f.projectedDaily.toFixed(2)}/d · Meta {f.targetStock} (Seg +{Math.ceil(f.safetyStock)})</>
+                            )}
                           </p>
                         )}
                         {mode === 'MINMAX' && (

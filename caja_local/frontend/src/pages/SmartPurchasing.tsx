@@ -25,7 +25,7 @@ import {
 } from '../utils/purchaseForecastEngine';
 
 type Mode = 'ESTADISTICAS' | 'MINMAX' | 'MANUAL';
-type QuickFilter = 'ALL' | 'TO_ORDER' | 'URGENT' | 'CLASS_A';
+type QuickFilter = 'ALL' | 'TO_ORDER' | 'URGENT' | 'ZERO_SILENT' | 'CLASS_A';
 
 interface SupplierPref {
   coverageDays: number;
@@ -56,6 +56,7 @@ export default function SmartPurchasing() {
   const [demandBoostPct, setDemandBoostPct] = useState(0); // Escenario "por si se vende más" (+0%, +10%, +20%, +35%)
   const [deductInTransit, setDeductInTransit] = useState(true);
   const [includeNegados, setIncludeNegados] = useState(true);
+  const [rescueZeroStockOutages, setRescueZeroStockOutages] = useState(true); // Rescata productos en 0 que llevan >30d sin mov por faltante
   const [showAllForSupplier, setShowAllForSupplier] = useState(false);
   const [quickFilter, setQuickFilter] = useState<QuickFilter>('TO_ORDER');
   const [listSearch, setListSearch] = useState('');
@@ -258,8 +259,9 @@ export default function SmartPurchasing() {
     serviceLevel,
     demandBoostPct,
     deductInTransit,
-    includeNegados
-  }), [daysToAnalyze, daysToCover, leadTimeDays, serviceLevel, demandBoostPct, deductInTransit, includeNegados]);
+    includeNegados,
+    rescueZeroStockOutages
+  }), [daysToAnalyze, daysToCover, leadTimeDays, serviceLevel, demandBoostPct, deductInTransit, includeNegados, rescueZeroStockOutages]);
 
   const allForecasts = useMemo(() => {
     return computeForecasts(
@@ -312,15 +314,19 @@ export default function SmartPurchasing() {
 
   // KPIs del proveedor actual
   const providerKpis = useMemo(() => {
-    let agotados = 0, criticos = 0, reponer = 0, outdatedMinMax = 0, negadosMatch = 0;
+    let agotados = 0, criticos = 0, reponer = 0, outdatedMinMax = 0, negadosMatch = 0, zeroSilent = 0, zeroNeverSold = 0;
     for (const f of providerForecasts) {
       if (f.risk === 'AGOTADO') agotados++;
       else if (f.risk === 'CRITICO') criticos++;
       else if (f.risk === 'REPONER') reponer++;
       if (f.minMaxOutdated) outdatedMinMax++;
       if (f.negadoQty > 0) negadosMatch++;
+      if (f.isZeroStockNoRecentSales) {
+        zeroSilent++;
+        if (f.calculatedQty === 0) zeroNeverSold++;
+      }
     }
-    return { agotados, criticos, reponer, outdatedMinMax, negadosMatch };
+    return { agotados, criticos, reponer, outdatedMinMax, negadosMatch, zeroSilent, zeroNeverSold };
   }, [providerForecasts]);
 
   // Simulador interactivo de escenarios "¿Y si se vende más?" (Base, +10%, +20%, +35%)
@@ -368,6 +374,9 @@ export default function SmartPurchasing() {
         if (quickFilter === 'URGENT') {
           return item.forecast.risk === 'AGOTADO' || item.forecast.risk === 'CRITICO';
         }
+        if (quickFilter === 'ZERO_SILENT') {
+          return item.forecast.isZeroStockNoRecentSales;
+        }
         if (quickFilter === 'CLASS_A') {
           return item.forecast.abcClass === 'A';
         }
@@ -375,7 +384,7 @@ export default function SmartPurchasing() {
           return item.orderQty > 0 || item.forecast.risk === 'AGOTADO' || item.forecast.risk === 'CRITICO';
         }
         if (!showAllForSupplier) {
-          return item.orderQty > 0 || item.forecast.sold120d > 0 || item.forecast.negadoQty > 0;
+          return item.orderQty > 0 || item.forecast.sold120d > 0 || item.forecast.prolongedStockoutRescued || item.forecast.negadoQty > 0;
         }
         return true;
       });
@@ -475,6 +484,34 @@ export default function SmartPurchasing() {
     if (mode === 'MANUAL') return;
     setCustomQtyByMode(prev => ({ ...prev, [mode]: {} }));
     showToast('✓ Cantidades restablecidas a las sugerencias calculadas por el sistema.');
+  };
+
+  // Surtir en 1 clic los productos en stock 0 que llevan >30 días sin venta usando su Máximo/Mínimo configurado
+  const handleRestockZeroSilentWithMinMax = () => {
+    const targets = providerForecasts.filter(f => f.isZeroStockNoRecentSales && f.product.id);
+    if (targets.length === 0) {
+      showToast('⚠️ No hay faltantes en 0 sin movimiento en los últimos 30 días.');
+      return;
+    }
+    const nextEdits: Record<number, number> = { ...customQtyByMode.ESTADISTICAS };
+    let applied = 0;
+    for (const f of targets) {
+      if (!f.product.id) continue;
+      // Si ya fue rescatado por historial 12M con cantidad > 0, respetamos el mayor entre rescate y mínimo
+      const fallbackQty = Math.max(
+        1,
+        Number(f.product.max_stock) > 0
+          ? Math.min(Number(f.product.max_stock), 6)
+          : Math.max(2, Number(f.product.min_stock) || 2)
+      );
+      const desired = f.calculatedQty > 0 ? f.calculatedQty : fallbackQty;
+      if (desired > 0 && nextEdits[f.product.id] === undefined) {
+        nextEdits[f.product.id] = desired;
+        applied++;
+      }
+    }
+    setCustomQtyByMode(prev => ({ ...prev, ESTADISTICAS: nextEdits }));
+    showToast(`✅ Se asignó surtido inicial (Mín/Máx) a ${applied} faltantes en 0 sin movimiento reciente.`, 4000);
   };
 
   const removeManualItem = (id: number) => {
@@ -1405,6 +1442,13 @@ export default function SmartPurchasing() {
                       <Flame className="w-3 h-3 text-rose-400" /> Urgentes ({providerKpis.agotados + providerKpis.criticos})
                     </button>
                     <button
+                      onClick={() => setQuickFilter('ZERO_SILENT')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-black transition-colors flex items-center gap-1 ${quickFilter === 'ZERO_SILENT' ? 'bg-amber-600/30 border border-amber-500/60 text-amber-200' : 'bg-nexus-800/70 text-slate-400 hover:text-white'}`}
+                      title="Productos con stock en 0 que llevan más de 30 días sin venta (faltantes prolongados)"
+                    >
+                      <AlertTriangle className="w-3 h-3 text-amber-400" /> Faltantes en 0 ({providerKpis.zeroSilent})
+                    </button>
+                    <button
                       onClick={() => setQuickFilter('CLASS_A')}
                       className={`px-2.5 py-1 rounded-lg text-[11px] font-black transition-colors ${quickFilter === 'CLASS_A' ? 'bg-amber-600/30 border border-amber-500/60 text-amber-200' : 'bg-nexus-800/70 text-slate-400 hover:text-white'}`}
                     >
@@ -1429,7 +1473,16 @@ export default function SmartPurchasing() {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-3 text-[11px] font-bold text-slate-300">
+                  <div className="flex items-center gap-3 text-[11px] font-bold text-slate-300 flex-wrap">
+                    <label className="flex items-center gap-1.5 cursor-pointer text-amber-300" title="Rescata productos con stock en 0 que dejaron de registrar venta >30 días usando su velocidad real cuando sí tenían inventario">
+                      <input
+                        type="checkbox"
+                        checked={rescueZeroStockOutages}
+                        onChange={e => setRescueZeroStockOutages(e.target.checked)}
+                        className="w-3.5 h-3.5 rounded"
+                      />
+                      Rescatar faltantes &gt;30d
+                    </label>
                     <label className="flex items-center gap-1.5 cursor-pointer" title="Resta cantidades que ya están en órdenes pendientes de recibir">
                       <input
                         type="checkbox"
@@ -1637,6 +1690,29 @@ export default function SmartPurchasing() {
               </div>
             )}
 
+            {/* BANNER DE AYUDA EN PESTAÑA "FALTANTES EN 0 (>30 DÍAS SIN VENTA)" */}
+            {mode === 'ESTADISTICAS' && quickFilter === 'ZERO_SILENT' && (
+              <div className="px-4 py-3 border-b border-amber-500/30 bg-amber-950/30 flex flex-wrap items-center justify-between gap-3 shrink-0">
+                <div className="text-xs text-amber-200 font-bold">
+                  <strong className="text-amber-300 uppercase">Faltantes en 0 sin movimiento en 30 días ({providerKpis.zeroSilent}):</strong>{' '}
+                  Los productos con ventas previas en los últimos 12 meses ya fueron <strong>rescatados automáticamente</strong> con su velocidad real cuando tenían stock.
+                  {providerKpis.zeroNeverSold > 0 && (
+                    <span className="text-slate-300 ml-1">
+                      ({providerKpis.zeroNeverSold} nunca tuvieron venta registrada — puedes reactivarlos con su Mín/Máx).
+                    </span>
+                  )}
+                </div>
+                {providerKpis.zeroNeverSold > 0 && (
+                  <button
+                    onClick={handleRestockZeroSilentWithMinMax}
+                    className="bg-amber-600 hover:bg-amber-500 text-white px-3 py-1.5 rounded-xl font-black text-[11px] uppercase flex items-center gap-1.5 shadow shrink-0"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" /> Surtir sin historial (Mín/Máx)
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* LIST AREA */}
             <div className="flex-1 overflow-y-auto custom-scrollbar p-4">
               <div className="space-y-3">
@@ -1691,11 +1767,22 @@ export default function SmartPurchasing() {
                                   <TrendingDown className="w-3 h-3" /> {Math.round(f.trendPct)}%
                                 </span>
                               )}
-                              {f.stockoutProtected && (
+                              {f.prolongedStockoutRescued ? (
+                                <span
+                                  className="text-[10px] font-black px-1.5 py-0.5 rounded-md bg-amber-500/25 border border-amber-400/60 text-amber-200"
+                                  title={f.reason}
+                                >
+                                  🔄 FALTANTE {f.daysSinceLastSale}d · ANTES {f.inStockMonthlyAvg.toFixed(1)}/MES
+                                </span>
+                              ) : f.stockoutProtected ? (
                                 <span className="text-[10px] font-black px-1.5 py-0.5 rounded-md bg-amber-500/20 border border-amber-500/40 text-amber-300" title="Venta reciente cayó con stock ≤1; proyección protegida con meses previos para evitar desabasto">
                                   ⚡ PROTEGIDO DESABASTO
                                 </span>
-                              )}
+                              ) : f.isZeroStockNoRecentSales && f.sold365d === 0 ? (
+                                <span className="text-[10px] font-black px-1.5 py-0.5 rounded-md bg-slate-700/60 border border-slate-500/50 text-slate-300">
+                                  EN 0 · SIN VENTA EN 12M
+                                </span>
+                              ) : null}
                               {f.negadoQty > 0 && includeNegados && (
                                 <span className="text-[10px] font-black px-1.5 py-0.5 rounded-md bg-fuchsia-500/20 border border-fuchsia-500/40 text-fuchsia-300">
                                   F4 CAJA: +{f.negadoQty}
@@ -1753,11 +1840,18 @@ export default function SmartPurchasing() {
                                 {f.m1} → {f.m2} → {f.m3} → <strong className="text-white">{f.m4}</strong>
                               </span>
                               <span className="text-blue-400 ml-1.5 font-black">({f.sold120d} pz)</span>
+                              {f.sold365d > f.sold120d && (
+                                <span className="text-amber-300 ml-1.5 font-bold">
+                                  · 12M: {f.sold365d} pz ({f.activeMonths365d}m activos)
+                                </span>
+                              )}
                             </span>
-                            <span className="text-cyan-300 font-bold">
-                              Proy: <strong className="text-white">{f.projectedDaily.toFixed(2)}/d</strong>
-                            </span>
-                            {f.targetStock > 0 && (
+                            {f.projectedDaily > 0 && (
+                              <span className="text-cyan-300 font-bold">
+                                Proy: <strong className="text-white">{f.projectedDaily.toFixed(2)}/d</strong>
+                              </span>
+                            )}
+                            {f.targetStock > 0 ? (
                               <span className="text-slate-400 font-bold">
                                 Demanda({daysToCover + leadTimeDays}d): <span className="text-slate-200">{Math.ceil(f.projectedDemand)}</span> + Seg: <span className="text-emerald-300">+{Math.ceil(f.safetyStock)}</span> = Meta <strong className="text-white">{f.targetStock} pz</strong>
                                 {item.orderQty > 0 && isFinite(f.daysOfStockAfterOrder) && (
@@ -1765,6 +1859,16 @@ export default function SmartPurchasing() {
                                     · Cubre ~{Math.min(99, f.daysOfStockAfterOrder).toFixed(0)}d
                                   </span>
                                 )}
+                              </span>
+                            ) : f.isZeroStockNoRecentSales && (
+                              <span className="text-amber-300/90 font-bold">
+                                Mín/Máx catálogo: {item.min_stock ?? 1}/{item.max_stock ?? 3}
+                                <button
+                                  onClick={() => updateOrderQty(item.id!, Math.max(1, Math.min(Number(item.max_stock) || 3, 6)))}
+                                  className="ml-2 px-2 py-0.5 bg-amber-600/30 hover:bg-amber-600 text-amber-200 hover:text-white border border-amber-500/50 rounded text-[10px] font-black uppercase transition-colors"
+                                >
+                                  + Reactivar ({Math.max(1, Math.min(Number(item.max_stock) || 3, 6))} pz)
+                                </button>
                               </span>
                             )}
                           </div>

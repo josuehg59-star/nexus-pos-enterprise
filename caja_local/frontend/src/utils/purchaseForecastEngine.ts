@@ -7,19 +7,23 @@ export type TrendDirection = 'CRECIENDO' | 'ESTABLE' | 'BAJANDO' | 'DESABASTO' |
 export type AbcClass = 'A' | 'B' | 'C';
 
 export interface ForecastConfig {
-  analysisDays: number;       // Default 120 (4 meses)
-  coverageDays: number;       // Días de cobertura deseados (ej. 15)
-  leadTimeDays: number;       // Tiempo de entrega del proveedor (ej. 2)
-  serviceLevel: ServiceLevel; // '90' | '95' | '98'
-  demandBoostPct: number;     // Proyección extra "por si se vende más" (0, 10, 20, 35, etc.)
-  deductInTransit: boolean;   // Descontar pedidos pendientes en tránsito
-  includeNegados: boolean;    // Considerar faltantes F4 solicitados en caja
+  analysisDays: number;           // Default 120 (4 meses)
+  coverageDays: number;           // Días de cobertura deseados (ej. 15)
+  leadTimeDays: number;           // Tiempo de entrega del proveedor (ej. 2)
+  serviceLevel: ServiceLevel;     // '90' | '95' | '98'
+  demandBoostPct: number;         // Proyección extra "por si se vende más" (0, 10, 20, 35, etc.)
+  deductInTransit: boolean;       // Descontar pedidos pendientes en tránsito
+  includeNegados: boolean;        // Considerar faltantes F4 solicitados en caja
+  rescueZeroStockOutages: boolean; // Rescatar productos en stock 0 que dejaron de vender por desabasto >30d
 }
 
 export interface ProductSalesIndex {
   byProductId: Map<number, {
     daily: Float64Array;      // 180 días: índice 0 = hoy, 179 = hace 179 días
     total180: number;
+    sold365d: number;         // Ventas acumuladas últimos 12 meses (para rescatar agotados >30-120d)
+    activeMonths365d: number; // Cantidad de meses distintos con venta en los últimos 12 meses
+    lastSaleTs: number;       // Timestamp de la última venta registrada
     revenue120: number;
     fromKardexFallback: boolean;
   }>;
@@ -35,6 +39,10 @@ export interface ProductForecast {
   // Ventas históricas
   soldInWindow: number;
   sold120d: number;
+  sold365d: number;
+  activeMonths365d: number;
+  inStockMonthlyAvg: number;       // Promedio mensual real SOLO en meses que tuvo stock/venta
+  daysSinceLastSale: number | null; // Días transcurridos desde la última venta (null si nunca vendió)
   m1: number; // Hace 91-120 días (mes más antiguo)
   m2: number; // Hace 61-90 días
   m3: number; // Hace 31-60 días
@@ -46,8 +54,8 @@ export interface ProductForecast {
   revenue120d: number;
   // Velocidad y proyección
   rawDailyAvg: number;
-  baseProjectedDaily: number; // Velocidad proyectada normal (0% boost)
-  projectedDaily: number;     // Velocidad proyectada con escenario (+demandBoostPct%)
+  baseProjectedDaily: number;
+  projectedDaily: number;
   dailySigma: number;
   baseProjectedDemand: number;
   projectedDemand: number;
@@ -64,17 +72,19 @@ export interface ProductForecast {
   hasMissingCost: boolean;
   inTransitQty: number;
   negadoQty: number;
-  baseCalculatedQty: number;  // Sugerido normal (0% boost)
-  calculatedQty: number;      // Sugerido con proyección (+demandBoostPct%)
-  extraProjectionQty: number; // Piezas extra agregadas por escenario "por si se vende más"
-  daysOfStock: number;        // Días de inventario actual a velocidad normal
-  daysOfStockAfterOrder: number; // Días cubiertos al recibir el pedido (a venta normal)
+  baseCalculatedQty: number;
+  calculatedQty: number;
+  extraProjectionQty: number;
+  daysOfStock: number;
+  daysOfStockAfterOrder: number;
   // Diagnóstico
   risk: RiskStatus;
   trend: TrendDirection;
   trendPct: number;
   abcClass: AbcClass;
   stockoutProtected: boolean;
+  prolongedStockoutRescued: boolean; // Agotado >=25d rescatado con su velocidad real cuando tenía stock
+  isZeroStockNoRecentSales: boolean; // Stock <= 0 y 0 ventas en los últimos 30 días (candidato a pestaña Faltantes)
   isSporadicOutlier: boolean;
   // Calibración Mín/Máx sugerida
   recommendedMin: number;
@@ -96,6 +106,7 @@ export interface SupplierPurchaseSummary {
   agotadosCount: number;
   criticosCount: number;
   reponerCount: number;
+  zeroStockSilentCount: number;
   totalPieces: number;
   estimatedInvestment: number;
   detectedCadenceDays: number | null;
@@ -115,6 +126,7 @@ export interface DemandScenarioComparison {
 
 const DAY_MS = 86_400_000;
 const MAX_HISTORY_DAYS = 180;
+const MAX_RESCUE_HISTORY_DAYS = 365;
 
 const SERVICE_LEVEL_PARAMS: Record<ServiceLevel, { z: number; capRatio: number; label: string }> = {
   '90': { z: 1.28, capRatio: 0.45, label: '90% (Conservador)' },
@@ -169,8 +181,8 @@ function isServiceOrVirtualProduct(p: Product): boolean {
 }
 
 /**
- * Construye el índice diario de ventas (últimos 180 días) en una sola pasada rápida.
- * Recupera ventas históricas por SKU principal, códigos alternos (barcode2/barcode3) y nombre exacto.
+ * Construye el índice diario de ventas (180 días de detalle diario + 365 días de historial
+ * para detectar y rescatar productos agotados que dejaron de registrar movimiento por desabasto).
  */
 export function buildSalesIndex(
   products: Product[],
@@ -219,11 +231,15 @@ export function buildSalesIndex(
   }
 
   const anchorTs = Math.max(nowTs, latestTicketTs);
-  const cutoffTs = anchorTs - MAX_HISTORY_DAYS * DAY_MS;
+  const cutoff180Ts = anchorTs - MAX_HISTORY_DAYS * DAY_MS;
+  const cutoff365Ts = anchorTs - MAX_RESCUE_HISTORY_DAYS * DAY_MS;
 
   const byProductId = new Map<number, {
     daily: Float64Array;
     total180: number;
+    sold365d: number;
+    activeMonthsMask: number; // Bitmask de 13 bloques de 30d en los últimos 365 días
+    lastSaleTs: number;
     revenue120: number;
     fromKardexFallback: boolean;
   }>();
@@ -234,6 +250,9 @@ export function buildSalesIndex(
       rec = {
         daily: new Float64Array(MAX_HISTORY_DAYS),
         total180: 0,
+        sold365d: 0,
+        activeMonthsMask: 0,
+        lastSaleTs: 0,
         revenue120: 0,
         fromKardexFallback
       };
@@ -248,10 +267,11 @@ export function buildSalesIndex(
 
   for (let i = 0; i < tickets.length; i++) {
     const ts = parsedTicketTimestamps[i];
-    if (!ts || ts < cutoffTs) continue;
-    analyzedTicketsCount++;
+    if (!ts || ts < cutoff365Ts) continue;
+    if (ts >= cutoff180Ts) analyzedTicketsCount++;
 
-    const daysAgo = Math.min(MAX_HISTORY_DAYS - 1, Math.max(0, Math.floor((anchorTs - ts) / DAY_MS)));
+    const daysAgo = Math.max(0, Math.floor((anchorTs - ts) / DAY_MS));
+    const monthBucket = Math.min(12, Math.floor(daysAgo / 30));
     const items = tickets[i].items;
     if (!Array.isArray(items) || items.length === 0) continue;
 
@@ -284,22 +304,38 @@ export function buildSalesIndex(
       }
 
       if (!matchedProd?.id) continue;
-      matchedTicketLines++;
-      if (recovered) recoveredByAltOrName++;
+      if (daysAgo < MAX_HISTORY_DAYS) {
+        matchedTicketLines++;
+        if (recovered) recoveredByAltOrName++;
+      }
 
       const rec = getOrCreate(matchedProd.id, false);
-      rec.daily[daysAgo] += netQty;
-      rec.total180 += netQty;
-      if (daysAgo < 120) {
-        const unitPrice = Number(item.price ?? matchedProd.price ?? 0);
-        const lineRev = Number(item.lineTotal) > 0 ? Number(item.lineTotal) : unitPrice * netQty;
-        rec.revenue120 += lineRev;
+      rec.sold365d += netQty;
+      rec.activeMonthsMask |= (1 << monthBucket);
+      if (ts > rec.lastSaleTs) rec.lastSaleTs = ts;
+
+      if (daysAgo < MAX_HISTORY_DAYS) {
+        rec.daily[daysAgo] += netQty;
+        rec.total180 += netQty;
+        if (daysAgo < 120) {
+          const unitPrice = Number(item.price ?? matchedProd.price ?? 0);
+          const lineRev = Number(item.lineTotal) > 0 ? Number(item.lineTotal) : unitPrice * netQty;
+          rec.revenue120 += lineRev;
+        }
       }
     }
   }
 
   // Fallback limpio desde Kardex únicamente para productos sin registro en tickets
-  const kardexOnly = new Map<number, { daily: Float64Array; total180: number; revenue120: number }>();
+  const kardexOnly = new Map<number, {
+    daily: Float64Array;
+    total180: number;
+    sold365d: number;
+    activeMonthsMask: number;
+    lastSaleTs: number;
+    revenue120: number;
+  }>();
+
   for (const k of kardex) {
     const tipo = String(k.tipo || '').trim().toUpperCase();
     if (tipo !== 'SALIDA' && tipo !== 'VENTA') continue;
@@ -309,7 +345,7 @@ export function buildSalesIndex(
     if (folioUp.startsWith('AUTO-CONV') || provUp.includes('AUTO-CONVERSI')) continue;
 
     const ts = parseUniversalTimestamp(k.fecha);
-    if (!ts || ts < cutoffTs) continue;
+    if (!ts || ts < cutoff365Ts) continue;
 
     const qty = Number(k.cantidad || 0);
     if (qty <= 0) continue;
@@ -321,16 +357,23 @@ export function buildSalesIndex(
     if (!matchedProd?.id) continue;
     if (byProductId.has(matchedProd.id)) continue;
 
-    const daysAgo = Math.min(MAX_HISTORY_DAYS - 1, Math.max(0, Math.floor((anchorTs - ts) / DAY_MS)));
+    const daysAgo = Math.max(0, Math.floor((anchorTs - ts) / DAY_MS));
+    const monthBucket = Math.min(12, Math.floor(daysAgo / 30));
+
     let kRec = kardexOnly.get(matchedProd.id);
     if (!kRec) {
-      kRec = { daily: new Float64Array(MAX_HISTORY_DAYS), total180: 0, revenue120: 0 };
+      kRec = { daily: new Float64Array(MAX_HISTORY_DAYS), total180: 0, sold365d: 0, activeMonthsMask: 0, lastSaleTs: 0, revenue120: 0 };
       kardexOnly.set(matchedProd.id, kRec);
     }
-    kRec.daily[daysAgo] += qty;
-    kRec.total180 += qty;
-    if (daysAgo < 120) {
-      kRec.revenue120 += Number(k.total || (matchedProd.price || 0) * qty);
+    kRec.sold365d += qty;
+    kRec.activeMonthsMask |= (1 << monthBucket);
+    if (ts > kRec.lastSaleTs) kRec.lastSaleTs = ts;
+    if (daysAgo < MAX_HISTORY_DAYS) {
+      kRec.daily[daysAgo] += qty;
+      kRec.total180 += qty;
+      if (daysAgo < 120) {
+        kRec.revenue120 += Number(k.total || (matchedProd.price || 0) * qty);
+      }
     }
   }
 
@@ -338,8 +381,28 @@ export function buildSalesIndex(
     byProductId.set(prodId, { ...val, fromKardexFallback: true });
   });
 
+  // Convertir bitmask a conteo de meses activos
+  const finalMap: ProductSalesIndex['byProductId'] = new Map();
+  byProductId.forEach((rec, prodId) => {
+    let bits = rec.activeMonthsMask;
+    let activeMonths365d = 0;
+    while (bits > 0) {
+      activeMonths365d += bits & 1;
+      bits >>= 1;
+    }
+    finalMap.set(prodId, {
+      daily: rec.daily,
+      total180: rec.total180,
+      sold365d: rec.sold365d,
+      activeMonths365d,
+      lastSaleTs: rec.lastSaleTs,
+      revenue120: rec.revenue120,
+      fromKardexFallback: rec.fromKardexFallback
+    });
+  });
+
   return {
-    byProductId,
+    byProductId: finalMap,
     anchorTs,
     matchedTicketLines,
     recoveredByAltOrName,
@@ -440,11 +503,6 @@ export function buildNegadosMap(negadosList: any[]): { bySku: Map<string, number
   return { bySku, byName };
 }
 
-/**
- * Calcula la proyección completa de demanda de 4 meses, stock de seguridad anti-desabasto,
- * escenario de crecimiento ("por si se vende más"), protección contra picos esporádicos,
- * inventario en caja padre, clasificación ABC y calibración Mín/Máx.
- */
 export function computeForecasts(
   products: Product[],
   salesIndex: ProductSalesIndex,
@@ -461,7 +519,6 @@ export function computeForecasts(
   const boostMultiplier = 1 + boostPct / 100;
   const { z, capRatio } = getServiceLevelInfo(config.serviceLevel);
 
-  // Mapa para localizar caja padre cuando un producto se vende suelto por conversión
   const prodBySkuUpper = new Map<string, Product>();
   const prodByNameUpper = new Map<string, Product>();
   for (const p of products) {
@@ -479,6 +536,13 @@ export function computeForecasts(
     const supplier = resolveProductSupplier(p, provIdToName);
     const salesRec = p.id ? salesIndex.byProductId.get(p.id) : undefined;
     const daily = salesRec?.daily;
+    const sold365d = salesRec?.sold365d || 0;
+    const activeMonths365d = salesRec?.activeMonths365d || 0;
+    const lastSaleTs = salesRec?.lastSaleTs || 0;
+    const daysSinceLastSale = lastSaleTs > 0
+      ? Math.max(0, Math.floor((salesIndex.anchorTs - lastSaleTs) / DAY_MS))
+      : null;
+    const inStockMonthlyAvg = activeMonths365d > 0 ? (sold365d / activeMonths365d) : 0;
 
     let m4 = 0, m3 = 0, m2 = 0, m1 = 0;
     let soldInWindow = 0;
@@ -524,7 +588,6 @@ export function computeForecasts(
     const effectiveStock = Math.max(0, currentStock);
     const hasMissingCost = !p.cost || Number(p.cost) <= 0;
 
-    // Verificar si el producto tiene caja padre con existencias en almacén
     let parentBoxStockPieces = 0;
     let parentBoxLabel: string | null = null;
     const parentTarget = String(p.parent_sku || p.caja_padre || '').trim().toUpperCase();
@@ -543,13 +606,18 @@ export function computeForecasts(
     const inTransitQty = (skuKey ? inTransitMap.bySku.get(skuKey) : undefined) || inTransitMap.byName.get(nameKey) || 0;
     const negadoQty = (skuKey ? negadosMap.bySku.get(skuKey) : undefined) || negadosMap.byName.get(nameKey) || 0;
 
+    // Producto en 0 (y sin cajas padre) que no ha registrado venta en los últimos 30 días (probable faltante prolongado)
+    const isOutOfStockPhysically = (effectiveStock + parentBoxStockPieces) <= 0;
+    const isZeroStockNoRecentSales = isOutOfStockPhysically && m4 === 0;
+
     // 1. Detección de pico atípico esporádico (ej. 1 sola venta grande en 4 meses para un evento)
     const isSporadicOutlier =
+      !isZeroStockNoRecentSales &&
       analysisDays >= 60 &&
       ((activeDays === 1 && maxDailySale >= 8) ||
         (activeDays <= 2 && maxDailySale >= 12 && maxDailySale >= Math.max(1, secondMaxDailySale) * 4));
 
-    // 2. Ventana efectiva (protege productos nuevos para no diluir su velocidad entre 120 días)
+    // 2. Ventana efectiva (protege productos nuevos)
     const isNewProduct =
       !isSporadicOutlier &&
       analysisDays >= 90 &&
@@ -568,22 +636,21 @@ export function computeForecasts(
     // 3. Velocidad diaria base proyectada (sin boost aún)
     let baseProjectedDaily = rawDailyAvg;
     let stockoutProtected = false;
+    let prolongedStockoutRescued = false;
     let trend: TrendDirection = 'SIN_VENTAS';
     let trendPct = 0;
 
     if (soldInWindow > 0) {
       if (isSporadicOutlier) {
-        // Amortiguar eventos únicos para no sobre-comprar inventario muerto
         baseProjectedDaily = Math.min(rawDailyAvg, Math.max(0.05, (soldInWindow * 0.5) / analysisDays));
         trend = 'ESPORADICO';
       } else if (isNewProduct) {
         baseProjectedDaily = soldInWindow / effectiveDays;
         trend = 'NUEVO';
       } else if (analysisDays >= 110) {
-        // Ponderación 4 meses: 40% M4 (último mes), 30% M3, 18% M2, 12% M1
         baseProjectedDaily = (0.40 * (m4 / 30)) + (0.30 * (m3 / 30)) + (0.18 * (m2 / 30)) + (0.12 * (m1 / 30));
 
-        // Protección anti-desabasto censurado
+        // Protección anti-desabasto censurado (1–2 meses)
         const priorTwoMonthsDaily = (m2 + m3) / 60;
         if (effectiveStock <= 1 && priorTwoMonthsDaily > 0 && (m4 / 30) < priorTwoMonthsDaily * 0.55) {
           baseProjectedDaily = Math.max(baseProjectedDaily, priorTwoMonthsDaily * 0.88);
@@ -591,7 +658,6 @@ export function computeForecasts(
           trend = 'DESABASTO';
         }
 
-        // Ajuste acotado por tendencia real (últimos 60d vs 60d previos)
         const recent60 = (m4 + m3) / 60;
         const older60 = (m2 + m1) / 60;
         if (older60 > 0) {
@@ -650,7 +716,29 @@ export function computeForecasts(
       }
     }
 
-    // 4. Desviación estándar diaria winsorizada (resiste picos atípicos de 1 solo día)
+    // 4. RESCATE DE DESABASTO PROLONGADO (stock = 0 por >= 25 días -> no pudo vender porque estuvo en faltante)
+    // Si tiene ventas previas en los últimos 12 meses (sold365d > 0), rescatamos su velocidad REAL de los meses con stock
+    if (
+      config.rescueZeroStockOutages &&
+      isOutOfStockPhysically &&
+      sold365d > 0 &&
+      daysSinceLastSale !== null &&
+      daysSinceLastSale >= 25
+    ) {
+      // Velocidad real únicamente en los meses que sí tuvo inventario y vendió
+      const inStockDailyRate = inStockMonthlyAvg / 30;
+      // Si estuvo agotado > 30 días, su promedio diluido en 120d subestima drásticamente la demanda real
+      if (inStockDailyRate > baseProjectedDaily * 1.15 || soldInWindow === 0) {
+        // Factor conservador (0.85 si lleva >120d agotado, 0.95 si lleva 25-120d agotado)
+        const rescueFactor = daysSinceLastSale > 120 ? 0.80 : 0.95;
+        baseProjectedDaily = Math.max(baseProjectedDaily, inStockDailyRate * rescueFactor);
+        prolongedStockoutRescued = true;
+        stockoutProtected = true;
+        trend = 'DESABASTO';
+      }
+    }
+
+    // 5. Desviación estándar diaria winsorizada
     let dailySigma = 0;
     if (daily && soldInWindow > 0) {
       const spikeCap = secondMaxDailySale > 0
@@ -670,20 +758,30 @@ export function computeForecasts(
         sumSq += diff * diff;
       }
       dailySigma = Math.sqrt(sumSq / Math.max(1, effectiveDays - 1));
+    } else if (prolongedStockoutRescued && baseProjectedDaily > 0) {
+      // Estimación prudente de variabilidad (Poisson: sigma ≈ sqrt(rate)) para productos rescatados
+      dailySigma = Math.sqrt(baseProjectedDaily);
     }
 
-    // 5. Cálculo de demanda base vs demanda con escenario ("por si se vende más")
+    const hasDemandSignal = soldInWindow > 0 || prolongedStockoutRescued;
+
+    // 6. Cálculo de demanda base vs demanda con escenario ("por si se vende más")
     const computeTarget = (dailyRate: number, sigmaVal: number) => {
-      if (soldInWindow <= 0 || dailyRate <= 0) return { demand: 0, safety: 0, target: 0 };
+      if (!hasDemandSignal || dailyRate <= 0) return { demand: 0, safety: 0, target: 0 };
       const demand = dailyRate * totalHorizonDays;
       let safety = 0;
-      if (isSporadicOutlier || (soldInWindow < 4 && analysisDays >= 60)) {
+      if (isSporadicOutlier || (!prolongedStockoutRescued && soldInWindow < 4 && analysisDays >= 60)) {
         safety = Math.min(1, demand * 0.45);
       } else {
         const rawSafety = z * sigmaVal * Math.sqrt(totalHorizonDays);
         safety = Math.min(rawSafety, Math.max(1, demand * capRatio));
       }
-      return { demand, safety, target: Math.ceil(demand + safety) };
+      let target = Math.ceil(demand + safety);
+      // Para productos rescatados por desabasto prolongado: asegurar al menos 1–2 piezas de reactivación
+      if (prolongedStockoutRescued && target < 2 && sold365d >= 2) {
+        target = 2;
+      }
+      return { demand, safety, target };
     };
 
     const baseCalc = computeTarget(baseProjectedDaily, dailySigma);
@@ -692,7 +790,7 @@ export function computeForecasts(
       ? computeTarget(projectedDaily, dailySigma * Math.sqrt(boostMultiplier))
       : baseCalc;
 
-    // 6. Stock disponible efectivo (incluye tránsito y piezas en caja padre si existen)
+    // 7. Stock disponible efectivo (incluye tránsito y piezas en caja padre si existen)
     const availableStock = effectiveStock + parentBoxStockPieces + (config.deductInTransit ? inTransitQty : 0);
 
     let baseCalculatedQty = Math.max(0, baseCalc.target - availableStock);
@@ -706,15 +804,15 @@ export function computeForecasts(
 
     const extraProjectionQty = Math.max(0, calculatedQty - baseCalculatedQty);
 
-    // 7. Días de inventario actual y tras recibir el pedido
+    // 8. Días de inventario actual y tras recibir el pedido
     const daysOfStock = baseProjectedDaily > 0 ? (availableStock / baseProjectedDaily) : Infinity;
     const daysOfStockAfterOrder = baseProjectedDaily > 0
       ? ((availableStock + calculatedQty) / baseProjectedDaily)
       : Infinity;
 
     let risk: RiskStatus = 'SIN_VENTAS';
-    if (soldInWindow > 0 || (config.includeNegados && negadoQty > 0)) {
-      if (effectiveStock + parentBoxStockPieces <= 0 && (!config.deductInTransit || inTransitQty <= 0)) {
+    if (hasDemandSignal || (config.includeNegados && negadoQty > 0)) {
+      if (isOutOfStockPhysically && (!config.deductInTransit || inTransitQty <= 0)) {
         risk = 'AGOTADO';
       } else if (daysOfStock <= Math.max(2, leadTimeDays + 1.5)) {
         risk = 'CRITICO';
@@ -725,29 +823,34 @@ export function computeForecasts(
       }
     }
 
-    // 8. Calibración sugerida de Stock Mínimo (Punto de Reorden) y Máximo
+    // 9. Calibración sugerida de Stock Mínimo (Punto de Reorden) y Máximo
     const reorderHorizon = Math.max(2, leadTimeDays + 2);
-    const reorderSafety = soldInWindow > 0 && !isSporadicOutlier
+    const reorderSafety = hasDemandSignal && !isSporadicOutlier
       ? Math.min(z * dailySigma * Math.sqrt(reorderHorizon), Math.max(1, projectedDaily * reorderHorizon * 0.6))
       : 0;
-    const recommendedMin = soldInWindow > 0
+    const recommendedMin = hasDemandSignal
       ? Math.max(1, Math.ceil(projectedDaily * reorderHorizon + reorderSafety))
       : (p.min_stock ?? 1);
-    const recommendedMax = soldInWindow > 0
+    const recommendedMax = hasDemandSignal
       ? Math.max(recommendedMin + 1, boostedCalc.target)
       : (p.max_stock ?? 2);
 
     const currentMin = p.min_stock ?? 1;
     const currentMax = p.max_stock ?? 10;
-    const minMaxOutdated = sold120d >= 4 && !isSporadicOutlier && (
+    const minMaxOutdated = (sold120d >= 4 || prolongedStockoutRescued) && !isSporadicOutlier && (
       currentMax < Math.ceil(recommendedMax * 0.75) ||
       currentMin < Math.floor(recommendedMin * 0.60) ||
       currentMax < recommendedMin
     );
 
-    // 9. Explicación clara para el dueño
-    let reason = 'Sin ventas registradas en el periodo';
-    if (soldInWindow > 0) {
+    // 10. Explicación clara para el dueño
+    let reason = isOutOfStockPhysically
+      ? 'Stock en 0 sin historial de ventas en los últimos 12 meses'
+      : 'Sin ventas registradas en el periodo';
+
+    if (prolongedStockoutRescued) {
+      reason = `En faltante hace ${daysSinceLastSale}d · Cuando tenía stock vendía ~${inStockMonthlyAvg.toFixed(1)}/mes (${sold365d} pz en ${activeMonths365d}m)`;
+    } else if (soldInWindow > 0) {
       const parts: string[] = [];
       if (risk === 'AGOTADO') parts.push('AGOTADO con demanda activa');
       else if (risk === 'CRITICO') parts.push(`Solo ${daysOfStock.toFixed(1)} días de stock`);
@@ -771,6 +874,10 @@ export function computeForecasts(
       supplier,
       soldInWindow,
       sold120d,
+      sold365d,
+      activeMonths365d,
+      inStockMonthlyAvg,
+      daysSinceLastSale,
       m1,
       m2,
       m3,
@@ -808,6 +915,8 @@ export function computeForecasts(
       trendPct,
       abcClass: 'C',
       stockoutProtected,
+      prolongedStockoutRescued,
+      isZeroStockNoRecentSales,
       isSporadicOutlier,
       recommendedMin,
       recommendedMax,
@@ -837,10 +946,6 @@ export function computeForecasts(
   return rawResults;
 }
 
-/**
- * Simula rápidamente el impacto de escenarios "por si se vende más" (Normal, +10%, +20%, +35%)
- * para el proveedor o catálogo filtrado actual.
- */
 export function computeDemandScenarios(
   forecasts: ProductForecast[],
   config: ForecastConfig,
@@ -866,17 +971,19 @@ export function computeDemandScenarios(
     for (const f of forecasts) {
       const available = f.effectiveStock + f.parentBoxStockPieces + (config.deductInTransit ? f.inTransitQty : 0);
       let qty = 0;
-      if (f.soldInWindow > 0 && f.baseProjectedDaily > 0) {
+      const hasSignal = f.soldInWindow > 0 || f.prolongedStockoutRescued;
+      if (hasSignal && f.baseProjectedDaily > 0) {
         const rate = f.baseProjectedDaily * mult;
         const demand = rate * totalHorizonDays;
         let safety = 0;
-        if (f.isSporadicOutlier || (f.soldInWindow < 4 && config.analysisDays >= 60)) {
+        if (f.isSporadicOutlier || (!f.prolongedStockoutRescued && f.soldInWindow < 4 && config.analysisDays >= 60)) {
           safety = Math.min(1, demand * 0.45);
         } else {
           const rawSafety = z * (f.dailySigma * Math.sqrt(mult)) * Math.sqrt(totalHorizonDays);
           safety = Math.min(rawSafety, Math.max(1, demand * capRatio));
         }
-        const target = Math.ceil(demand + safety);
+        let target = Math.ceil(demand + safety);
+        if (f.prolongedStockoutRescued && target < 2 && f.sold365d >= 2) target = 2;
         qty = Math.max(0, target - available);
       }
       if (config.includeNegados && f.negadoQty > 0) {
@@ -929,6 +1036,7 @@ export function buildSupplierSummaries(
         agotadosCount: 0,
         criticosCount: 0,
         reponerCount: 0,
+        zeroStockSilentCount: 0,
         totalPieces: 0,
         estimatedInvestment: 0,
         detectedCadenceDays: cad?.avgGapDays ?? null,
@@ -942,6 +1050,7 @@ export function buildSupplierSummaries(
     if (f.risk === 'AGOTADO') entry.agotadosCount++;
     else if (f.risk === 'CRITICO') entry.criticosCount++;
     else if (f.risk === 'REPONER') entry.reponerCount++;
+    if (f.isZeroStockNoRecentSales) entry.zeroStockSilentCount++;
 
     if (f.calculatedQty > 0) {
       entry.itemsToOrderCount++;
